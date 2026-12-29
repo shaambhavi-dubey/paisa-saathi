@@ -17,6 +17,8 @@ import type { Persona } from '../../types';
 interface NativeMobileViewProps {
   onTriggerVoiceQuery: (query: string) => void;
   onOpenVoiceDrawer: () => void;
+  onPressMic: () => void;
+  isRecording: boolean;
   showToast: (msg: string) => void;
   onSwitchToSimulator: () => void;
   persona?: Persona;
@@ -25,23 +27,17 @@ interface NativeMobileViewProps {
 export const NativeMobileView: React.FC<NativeMobileViewProps> = ({
   onTriggerVoiceQuery,
   onOpenVoiceDrawer,
+  onPressMic,
+  isRecording,
   showToast,
   onSwitchToSimulator,
   persona,
 }) => {
   const [activeTab, setActiveTab] = useState<'home' | 'khata' | 'voice' | 'help'>('home');
-  const [isMicActive, setIsMicActive] = useState(false);
 
   const handleMicClick = () => {
-    setIsMicActive(!isMicActive);
-    if (!isMicActive) {
-      showToast('साथी सुन रहा है... स्पष्ट हिंदी में बोलें');
-      if (navigator.vibrate) navigator.vibrate(40);
-      setTimeout(() => {
-        setIsMicActive(false);
-        onOpenVoiceDrawer();
-      }, 2000);
-    }
+    if (navigator.vibrate) navigator.vibrate(40);
+    onPressMic();
   };
 
   return (
@@ -341,8 +337,12 @@ export const NativeMobileView: React.FC<NativeMobileViewProps> = ({
               <span className="w-1 bg-[#00452e] rounded-full animate-pulse h-4"></span>
             </div>
             <div>
-              <span className="text-[11px] text-[#00452e] font-bold block">साथी सुन रहा है...</span>
-              <span className="text-[9px] text-slate-500">स्पष्ट हिंदी में बोलें</span>
+              <span className="text-[11px] text-[#00452e] font-bold block">
+                {isRecording ? 'साथी सुन रहा है...' : 'बोलने के लिए माइक दबाएँ'}
+              </span>
+              <span className="text-[9px] text-slate-500">
+                {isRecording ? 'रोकने के लिए फिर टैप करें' : 'स्पष्ट हिंदी में बोलें'}
+              </span>
             </div>
           </div>
 
@@ -350,7 +350,7 @@ export const NativeMobileView: React.FC<NativeMobileViewProps> = ({
           <button
             onClick={handleMicClick}
             className={`w-14 h-14 rounded-full text-white shadow-lg flex items-center justify-center transition-all ${
-              isMicActive ? 'bg-[#00452e] scale-105' : 'bg-[#984700] hover:scale-105'
+              isRecording ? 'bg-rose-600 scale-105 ring-4 ring-rose-300' : 'bg-[#984700] hover:scale-105'
             }`}
           >
             <Mic className="w-6 h-6" />

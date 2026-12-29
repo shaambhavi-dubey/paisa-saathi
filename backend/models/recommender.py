@@ -29,6 +29,39 @@ from sklearn.model_selection import train_test_split
 
 MODEL_DIR = "data/models"
 RECOMMENDER_PATH = os.path.join(MODEL_DIR, "recommender_lgb.joblib")
+STRESS_RESULTS_PATH = os.path.join(MODEL_DIR, "customer_stress_results.csv")
+
+_recommender_artifact = None
+_stress_lookup_cache = None
+
+
+def _get_recommender_artifact():
+    global _recommender_artifact
+    if _recommender_artifact is None:
+        _recommender_artifact = joblib.load(RECOMMENDER_PATH)
+    return _recommender_artifact
+
+
+def _get_detected_stress(customer_id: str, results_path: str = STRESS_RESULTS_PATH) -> Optional[bool]:
+    """Read unified detected stress flag from customer_stress_results.csv."""
+    global _stress_lookup_cache
+    if _stress_lookup_cache is None:
+        if os.path.exists(results_path):
+            df = pd.read_csv(results_path)
+            _stress_lookup_cache = {
+                str(row["customer_id"]): bool(row["pred_stressed"])
+                for _, row in df.iterrows()
+            }
+        else:
+            _stress_lookup_cache = {}
+    return _stress_lookup_cache.get(customer_id)
+
+
+def clear_recommender_caches():
+    """Clear cached model and stress lookup (useful after retraining)."""
+    global _recommender_artifact, _stress_lookup_cache
+    _recommender_artifact = None
+    _stress_lookup_cache = None
 
 
 def prepare_recommender_dataset(
@@ -163,18 +196,23 @@ def generate_recommendation_with_guardrail(
     customer_profile: dict,
     rhythm_features: dict,
     model_artifact: Optional[dict] = None,
+    detected_stressed: Optional[bool] = None,
 ) -> dict:
     """
     Applies Policy Layer & Anti-Predatory Guardrails, then runs Recommender.
     Returns recommendation, explanation in Hindi, and policy flag.
     """
     if model_artifact is None:
-        model_artifact = joblib.load(RECOMMENDER_PATH)
+        model_artifact = _get_recommender_artifact()
 
     model = model_artifact["model"]
 
-    # 1. Anti-Predatory Stress Gate
-    is_stressed = bool(customer_profile.get("stressed", False))
+    # 1. Anti-Predatory Stress Gate (unified with /api/stress detection)
+    if detected_stressed is not None:
+        is_stressed = bool(detected_stressed)
+    else:
+        cached_stress = _get_detected_stress(customer_id)
+        is_stressed = cached_stress if cached_stress is not None else bool(customer_profile.get("stressed", False))
     monthly_income = customer_profile.get("base_daily_income", 1000) * 30
     emi_amount = customer_profile.get("emi_amount", 0)
     debt_burden = emi_amount / max(monthly_income, 1)

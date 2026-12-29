@@ -11,63 +11,68 @@ import { BankerDashboard } from './components/banker/BankerDashboard';
 import { NativeMobileView } from './components/mobile/NativeMobileView';
 import { AddPersonModal } from './components/modals/AddPersonModal';
 import type { PersonaKey, Persona, ChatMessage } from './types';
-import { checkBackendHealth, processVoiceText, processVoiceAudio } from './services/api';
+import {
+  checkBackendHealth,
+  processVoiceText,
+  processVoiceAudio,
+  synthesizeSpeechAudio,
+} from './services/api';
 import { Send, PiggyBank, Mic, Sparkles } from 'lucide-react';
 
 const BASE_PERSONAS: Record<string, Persona> = {
   ramesh: {
-    id: 'C00000',
+    id: 'C00098',
     name: 'Ramesh Kumar',
-    role: 'सब्जी विक्रेता • Mandi Tier-2',
+    role: 'सब्जी विक्रेता • Mandi Tier-3',
     account: 'Canara Bank A/c •••• 4019',
     balance: '₹4,850',
-    dailyAvg: '₹1,100',
+    dailyAvg: '₹1,815',
     peakDay: 'Friday',
     peakAmount: '₹2,800',
-    loanOffer: '₹20,000',
-    weeklyEmi: '₹500 / week',
+    loanOffer: '₹36,300',
+    weeklyEmi: '₹900 / week',
     contractId: 'CTR-58A7AF',
     initials: 'RK',
   },
   sunita: {
-    id: 'C00119',
+    id: 'C00012',
     name: 'Sunita Bai',
     role: 'कपास किसान • Cotton Smallholder',
     account: 'SBI Bank A/c •••• 8211',
     balance: '₹12,400',
-    dailyAvg: '₹1,800',
+    dailyAvg: '₹556',
     peakDay: 'Tuesday',
     peakAmount: '₹4,200',
-    loanOffer: '₹45,000',
-    weeklyEmi: '₹1,200 / Bi-weekly',
+    loanOffer: '₹11,100',
+    weeklyEmi: '₹1,375 / monthly',
     contractId: 'CTR-33F90A',
     initials: 'SB',
   },
   amit: {
-    id: 'C00305',
+    id: 'C00026',
     name: 'Amit Rawat',
     role: 'डिलीवरी पार्टनर • Gig Worker',
     account: 'Paytm Payments Bank •••• 1092',
     balance: '₹2,150',
-    dailyAvg: '₹850',
+    dailyAvg: '₹680',
     peakDay: 'Sunday',
     peakAmount: '₹1,950',
-    loanOffer: '₹15,000',
+    loanOffer: '₹13,600',
     weeklyEmi: '₹400 / Mon',
     contractId: 'CTR-90B22C',
     initials: 'AR',
   },
   vikram: {
-    id: 'C00481',
+    id: 'C00041',
     name: 'Vikram Sen',
     role: 'वेतनभोगी • Salaried Baseline',
     account: 'HDFC Bank A/c •••• 7744',
     balance: '₹38,500',
-    dailyAvg: '₹2,500',
+    dailyAvg: '₹1,325',
     peakDay: '1st of Month',
-    peakAmount: '₹50,000',
-    loanOffer: '₹1,00,000',
-    weeklyEmi: '₹8,500 / Monthly',
+    peakAmount: '₹39,750',
+    loanOffer: '₹26,500',
+    weeklyEmi: '₹3,200 / Monthly',
     contractId: 'CTR-11D8E7',
     initials: 'VS',
   },
@@ -220,17 +225,21 @@ export const App: React.FC = () => {
         stream.getTracks().forEach((track) => track.stop());
         setIsRecording(false);
 
-        const audioBlob = new Blob(audioChunksRef.current, { type: 'audio/webm' });
+        const recorderMime = mediaRecorder.mimeType || 'audio/webm';
+        const audioBlob = new Blob(audioChunksRef.current, { type: recorderMime });
         if (audioBlob.size === 0) {
           showToast('⚠️ No audio captured. Please try again.');
           return;
         }
 
-        showToast('🔄 Processing voice... (Prisma STT → Evon LLM → Timbre TTS)');
+        showToast('🔄 Processing voice... (Prisma STT → LLM → Timbre TTS)');
         setIsDrawerOpen(true);
 
         // Send real audio to backend for STT → LLM → TTS pipeline
         const res = await processVoiceAudio(audioBlob, persona.id);
+        if (res.isFallback) {
+          showToast(`⚠️ Backend voice error: ${res.error || 'unreachable'}`);
+        }
 
         // Add user message with real transcript from Prisma STT
         const userMsg: ChatMessage = {
@@ -252,7 +261,7 @@ export const App: React.FC = () => {
           hindiText: res.assistant_reply,
           englishSubtitle: res.assistant_reply,
           audioBase64: res.audio_base64 || undefined,
-          audioDuration: '0:08',
+          audioDuration: res.latency?.tts_seconds ? `${res.latency.tts_seconds}s` : '0:08',
         };
         setMessages((prev) => [...prev, assistantMsg]);
 
@@ -284,6 +293,9 @@ export const App: React.FC = () => {
     setMessages((prev) => [...prev, userMsg]);
 
     const res = await processVoiceText(text, persona.id);
+    if (res.isFallback) {
+      showToast(`⚠️ Backend unreachable: ${res.error || 'offline fallback shown'}`);
+    }
     const assistantMsg: ChatMessage = {
       id: (Date.now() + 1).toString(),
       sender: 'assistant',
@@ -292,7 +304,7 @@ export const App: React.FC = () => {
       hindiText: res.assistant_reply,
       englishSubtitle: res.assistant_reply,
       audioBase64: res.audio_base64 || undefined,
-      audioDuration: '0:08',
+      audioDuration: res.latency?.tts_seconds ? `${res.latency.tts_seconds}s` : '0:08',
     };
     setMessages((prev) => [...prev, assistantMsg]);
 
@@ -301,6 +313,23 @@ export const App: React.FC = () => {
       playBase64Audio(res.audio_base64);
     }
   };
+
+  const handleSpeakViaTts = useCallback(
+    async (text: string) => {
+      showToast(`🔊 Speaking via Timbre TTS...`);
+      const res = await synthesizeSpeechAudio(text, 'hi-IN', 'Nalini');
+      if (res.audio_base64) {
+        playBase64Audio(res.audio_base64);
+      } else if ('speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+        const utterance = new SpeechSynthesisUtterance(text);
+        utterance.lang = 'hi-IN';
+        utterance.rate = 0.95;
+        window.speechSynthesis.speak(utterance);
+      }
+    },
+    [playBase64Audio]
+  );
 
   const handlePlayAudioNote = (msg: ChatMessage) => {
     if (msg.audioBase64) {
@@ -363,6 +392,8 @@ export const App: React.FC = () => {
                   handleSendManualMessage(q);
                 }}
                 onOpenVoiceDrawer={() => setIsDrawerOpen(true)}
+                onPressMic={handleMicPress}
+                isRecording={isRecording}
                 showToast={showToast}
                 onSwitchToSimulator={() => setCustomerSubMode('simulator')}
                 persona={persona}
@@ -448,8 +479,10 @@ export const App: React.FC = () => {
                             setTimeout(() => setIsLoanOpen(false), 2400);
                           }}
                           showToast={showToast}
+                          customerId={persona.id}
                           customerName={persona.name}
                           contractId={persona.contractId}
+                          onPlayText={handleSpeakViaTts}
                         />
                       ) : (
                         /* Standard Home Dashboard */
@@ -609,17 +642,20 @@ export const App: React.FC = () => {
       {/* F3: Scam Anomaly Intercept Modal */}
       <ScamAlertModal
         isOpen={isScamModalOpen}
+        customerId={persona.id}
         onCancel={() => {
           setIsScamModalOpen(false);
-          showToast('🛡️ Transfer cancelled safely. Flagged payee forwarded to Mule Interceptor.');
+          showToast('🛡️ Transfer cancelled safely.');
         }}
-        onProceedAnyway={() => {
+        onProceedAnyway={(res) => {
           setIsScamModalOpen(false);
-          showToast('⚠️ Transfer halted: Voice confirmation failed risk safety threshold.');
+          if (res?.is_suspicious) {
+            showToast('⚠️ Transfer halted: High risk requires explicit voice confirmation.');
+          } else {
+            showToast('✅ Safe transfer confirmed.');
+          }
         }}
-        onPlayWarningAudio={() =>
-          showToast('🔊 Warning Audio: "सचेत रहें! यह खाता संदिग्ध पाया गया है..."')
-        }
+        onPlayWarningAudio={(text) => handleSpeakViaTts(text)}
       />
 
       {/* Add New Custom Profile Modal */}

@@ -72,23 +72,32 @@ def _check(response: httpx.Response, name: str) -> None:
         )
 
 
-async def transcribe_audio(audio_bytes: bytes, language: str = "hi-IN") -> dict:
+async def transcribe_audio(
+    audio_bytes: bytes,
+    language: str = "hi-IN",
+    filename: str = "audio.wav",
+    content_type: str = "audio/wav",
+) -> dict:
     """
-    Prisma STT. Documented limits: WAV/MP3/OGG/FLAC/AAC/M4A, 8-44.1 kHz, max 60 s.
+    Prisma STT. Documented limits: WAV/MP3/OGG/FLAC/AAC/M4A/WEBM, 8-44.1 kHz, max 60 s.
 
     Args:
         audio_bytes: audio file bytes
         language: BCP-47 code such as "hi-IN" or "en-IN"
+        filename: original filename (extension helps server-side ffmpeg detection)
+        content_type: MIME type of the uploaded audio
 
     Returns:
         {"text": "<transcript>", "raw": <full JSON response>}
     """
+    safe_filename = filename or "audio.wav"
+    safe_content_type = content_type or "audio/wav"
     async with httpx.AsyncClient(timeout=60.0) as client:
         # Do not set Content-Type manually: httpx adds the multipart boundary.
         response = await client.post(
             f"{GNANI_BASE_URL}/stt/v3",
             headers=HEADERS,
-            files={"audio_file": ("audio.wav", audio_bytes, "audio/wav")},
+            files={"audio_file": (safe_filename, audio_bytes, safe_content_type)},
             data={"language_code": language},
         )
         _check(response, "Prisma STT")

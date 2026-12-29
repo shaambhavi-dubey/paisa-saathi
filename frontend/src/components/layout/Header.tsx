@@ -54,14 +54,14 @@ export const Header: React.FC<HeaderProps> = ({
 
           {/* Gnani Engine Pill */}
           <div className="hidden xl:flex items-center gap-2 bg-slate-800/80 px-2.5 py-1 rounded-full border border-slate-700 text-[11px] text-slate-300">
-            <span className={`w-2 h-2 rounded-full ${isBackendConnected ? 'bg-teal-400 animate-pulse' : 'bg-emerald-400'}`}></span>
+            <span className={`w-2 h-2 rounded-full ${isBackendConnected ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'}`}></span>
             <span>
               Gnani Engine: <strong className="text-teal-300">Prisma STT</strong> •{' '}
-              <strong className="text-emerald-300">Evon LLM</strong> •{' '}
+              <strong className="text-emerald-300">LLM</strong> •{' '}
               <strong className="text-amber-300">Timbre TTS</strong>
             </span>
-            <span className="text-[10px] bg-emerald-900/60 text-emerald-300 px-1.5 rounded font-mono">
-              24ms Latency
+            <span className={`text-[10px] px-1.5 rounded font-mono ${isBackendConnected ? 'bg-emerald-900/60 text-emerald-300' : 'bg-amber-900/60 text-amber-300'}`}>
+              {isBackendConnected ? 'Connected' : 'Offline'}
             </span>
           </div>
         </div>

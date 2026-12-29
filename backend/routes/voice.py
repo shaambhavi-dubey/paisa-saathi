@@ -57,7 +57,7 @@ def build_system_prompt(customer_id: Optional[str] = None, step: Optional[int] =
         "3. Tone: Sahayak, aadarpoorvak aur protsahak, bina kisi dabav ke.\n"
         "4. Koshish karein ki grahak ko lage ki bank unki cashflow rhythm (bazaar ka din, fasal ka samay) ko samajhta hai.\n"
         "5. Loan aavedan ke steps: Agar grahak loan ke steps, prakriya ya aavedan ke baare mein pooche, toh unhe spasht batayein:\n"
-        "   Paisa Saathi par digital loan lene ke 5 aasan steps hain: 1) Bhasha chunav, 2) Data sahmati (Consent), 3) Pehchan pushti, 4) Mandi aay pushti, aur 5) Manpasand offer accept karna.\n"
+        "   Paisa Saathi par digital loan lene ke 6 aasan steps hain: 1) Bhasha aur mode chunav, 2) Data sahmati (DPDP Consent), 3) Pehchan pushti, 4) Aay aur vyapar pushti, 5) Manpasand offer accept karna, aur 6) Antim bolkar ya tap karke pushti.\n"
         "   Grahak screen par 'Apply for Loan' button daba kar ya bolkar abhi aavedan shuru kar sakte hain.\n"
         "6. Hamesha pehle grahak ke prashna ka seedha aur vishwasniya uttar dein. Kabhi bhi bina sawal ka uttar diye default bhasha chunne ka message na doharayein."
     )
@@ -144,10 +144,15 @@ async def process_audio(
     if len(audio_bytes) == 0:
         raise HTTPException(status_code=400, detail="Empty audio file received")
 
-    # Step 1: Prisma STT
+    # Step 1: Prisma STT (forward original filename and MIME type for ffmpeg)
     t0 = time.time()
     try:
-        stt_result = await transcribe_audio(audio_bytes, language=language)
+        stt_result = await transcribe_audio(
+            audio_bytes,
+            language=language,
+            filename=audio_file.filename or "audio.wav",
+            content_type=audio_file.content_type or "audio/wav",
+        )
         user_transcript = stt_result.get("text", "").strip()
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"Prisma STT failed: {e}")
@@ -254,12 +259,15 @@ async def text_to_speech(
     voice: str = Form("Nalini"),
 ):
     """Direct TTS endpoint."""
-    audio_bytes = await synthesize_speech(text=text, language=language, voice=voice)
-    return {
-        "audio_base64": base64.b64encode(audio_bytes).decode("utf-8"),
-        "format": "audio/wav",
-        "size_bytes": len(audio_bytes),
-    }
+    try:
+        audio_bytes = await synthesize_speech(text=text, language=language, voice=voice)
+        return {
+            "audio_base64": base64.b64encode(audio_bytes).decode("utf-8"),
+            "format": "audio/wav",
+            "size_bytes": len(audio_bytes),
+        }
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Timbre TTS failed: {e}")
 
 
 @router.post("/stt")
@@ -269,5 +277,13 @@ async def speech_to_text(
 ):
     """Direct STT endpoint."""
     audio_bytes = await audio_file.read()
-    result = await transcribe_audio(audio_bytes, language=language)
-    return result
+    try:
+        result = await transcribe_audio(
+            audio_bytes,
+            language=language,
+            filename=audio_file.filename or "audio.wav",
+            content_type=audio_file.content_type or "audio/wav",
+        )
+        return result
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Prisma STT failed: {e}")

@@ -27,6 +27,29 @@ export interface ChatMessage {
   audioBase64?: string;
 }
 
+export interface JourneyOffer {
+  customer_id?: string;
+  action?: string;
+  product_recommended?: 'WORKING_CAPITAL_LOAN' | 'RECURRING_DEPOSIT' | null;
+  propensity_score?: number;
+  guardrail_triggered?: string | null;
+  loan_blocked?: boolean;
+  details?: {
+    amount?: number;
+    repayment_frequency?: string;
+    recommended_day?: string;
+    monthly_deposit?: number;
+    tenure_months?: number;
+    interest_rate?: string;
+  };
+  emi_restructure_offer?: {
+    current_emi: number;
+    suggested_grace_days: number;
+    message: string;
+  };
+  reason_hindi?: string;
+}
+
 export interface JourneySessionState {
   session_id: string;
   customer_id: string;
@@ -38,30 +61,31 @@ export interface JourneySessionState {
     share_transactions: boolean;
     verify_identity: boolean;
     evaluate_offers: boolean;
+    granted_at?: string;
+    withdrawn_at?: string;
   };
-  identity: Record<string, any>;
-  income_business: Record<string, any>;
-  offer?: {
-    product_name: string;
-    product_code: string;
-    approved_amount: number;
-    recommended_instalment: number;
-    frequency: string;
-    day_of_repayment: string;
-    interest_rate_monthly: number;
-    tenure_weeks: number;
-    reason_hindi: string;
-    reason_en: string;
-    affordability_ratio: number;
+  identity: {
+    synthetic_id?: string;
+    verified?: boolean;
+    [key: string]: unknown;
   };
+  income_business: {
+    persona?: string;
+    daily_income?: number;
+    confirmed?: boolean;
+    [key: string]: unknown;
+  };
+  offer?: JourneyOffer | null;
   confirmation?: {
     contract_id: string;
-    confirmed_at: string;
+    agreed_at?: string;
     status: string;
-  };
+  } | null;
   status: string;
   spoken_prompt_hindi: string;
   spoken_prompt_en: string;
+  last_updated?: string;
+  isFallback?: boolean;
 }
 
 export interface StressQueueItem {
@@ -75,14 +99,33 @@ export interface StressQueueItem {
   recommended_action: string;
 }
 
+export interface StressQueueResponse {
+  total_stressed_detected: number;
+  queue: StressQueueItem[];
+  isFallback?: boolean;
+}
+
+export interface CustomerStressResponse {
+  customer_id: string;
+  is_stressed: boolean;
+  inflow_drop_percentage?: number;
+  support_action?: {
+    type: string;
+    message_hindi: string;
+    suggested_grace_days?: number;
+    current_emi?: number;
+  } | null;
+  policy_block_new_loans?: boolean;
+  isFallback?: boolean;
+}
+
 export interface FraudCheckResponse {
-  is_flagged: boolean;
-  risk_level: string;
+  payee_id: string;
+  amount: number;
   risk_score: number;
-  anomaly_score: number;
-  explanation_hindi: string;
-  explanation_en: string;
-  fan_in_count: number;
-  shared_devices: number;
-  recommended_action: string;
+  is_suspicious: boolean;
+  action_required: string;
+  explanation: string;
+  voice_warning_hindi: string | null;
+  isFallback?: boolean;
 }

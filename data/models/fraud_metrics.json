@@ -3,13 +3,15 @@
   "precision": 1.0,
   "recall": 1.0,
   "f1_score": 1.0,
+  "person_p2p_fpr": 0.0,
+  "scam_recall_all": 1.0,
   "feature_importances": {
-    "amount": 182.0,
+    "amount": 250.0,
     "is_new_payee": 1.0,
-    "payee_fan_in": 116.0,
-    "payee_account_age": 32.0,
-    "payee_device_sharing": 6.0,
+    "payee_account_age": 66.0,
+    "payee_device_sharing": 125.0,
     "sender_device_sharing": 0.0,
-    "amount_deviation_ratio": 7.0
+    "amount_deviation_ratio": 24.0,
+    "payee_graph_in_degree": 0.0
   }
 }

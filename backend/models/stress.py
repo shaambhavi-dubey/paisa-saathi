@@ -52,30 +52,46 @@ def detect_stress_for_series(
 ) -> Tuple[bool, int, float]:
     """
     Rhythm-Aware Stress Detection:
-    Distinguishes natural agricultural lumpy harvest gaps from genuine financial distress.
-    
+    Uses persona-calibrated rolling windows so normal monthly salary gaps
+    and post-harvest agricultural seasonality do not trigger false alarms.
+
     Returns:
       - is_stressed (bool)
       - detected_day_idx (int, -1 if not detected)
-      - min_ratio (float, minimum rolling ratio observed)
+      - min_ratio (float, minimum rolling ratio observed; 1.0 = no drop)
     """
     n_days = len(daily_series)
-    if n_days < baseline_days + window_days:
-        return False, -1, 1.0
 
     # Persona-calibrated parameters
-    if persona == "farmer":
-        # Farmers have natural dry spells between harvests; require deeper drop over longer window
-        drop_threshold = 0.50
-        min_sustained_days = 10
-    elif persona == "salaried":
-        # Salaried gets paid once a month; evaluate monthly window
-        drop_threshold = 0.35
+    if persona == "salaried":
+        # Monthly cycle: a 32-day rolling window always covers at least one payday
+        window_days = 32
+        baseline_days = 62
+        drop_threshold = 0.28
         min_sustained_days = 5
+        eval_start = baseline_days
+        post_harvest_start = 0
+    elif persona == "farmer":
+        # Lumpy harvest seasonality (Apr-May peaks, Jun-Sep trickle):
+        # compare post-harvest 30-day rolling mean against post-harvest baseline
+        # so the expected end of harvest does not cause 100% false positives.
+        window_days = 30
+        baseline_days = 45
+        drop_threshold = 0.55
+        min_sustained_days = 10
+        post_harvest_start = 60 if n_days > 135 else 0
+        eval_start = post_harvest_start + baseline_days
     else:  # vendor, gig_worker
-        # Daily rhythm: detect 38%+ drop sustained over multiple days
-        drop_threshold = 0.38
+        # Daily/weekly rhythm: detect sustained 30%+ drop over a full week
+        window_days = 14
+        baseline_days = 45
+        drop_threshold = 0.30
         min_sustained_days = 7
+        eval_start = baseline_days
+        post_harvest_start = 0
+
+    if n_days <= eval_start:
+        return False, -1, 1.0
 
     rolling_window = pd.Series(daily_series).rolling(window=window_days, min_periods=window_days).mean().values
 
@@ -84,13 +100,17 @@ def detect_stress_for_series(
     is_stressed = False
     consecutive_low_days = 0
 
-    for day in range(baseline_days, n_days):
-        baseline = np.mean(daily_series[max(0, day - baseline_days):day])
+    for day in range(eval_start, n_days):
+        base_start = max(post_harvest_start, day - baseline_days)
+        baseline = float(np.mean(daily_series[base_start:day]))
         if baseline <= 10:
             continue
 
         curr_window = rolling_window[day]
-        ratio = curr_window / baseline
+        if np.isnan(curr_window):
+            continue
+
+        ratio = float(curr_window / baseline)
         if ratio < min_ratio:
             min_ratio = ratio
 
@@ -102,7 +122,7 @@ def detect_stress_for_series(
         else:
             consecutive_low_days = 0
 
-    return is_stressed, detected_day, float(min_ratio)
+    return is_stressed, detected_day, float(max(0.0, min(1.0, min_ratio)))
 
 
 def evaluate_stress_detector(
@@ -158,14 +178,19 @@ def evaluate_stress_detector(
 
     res_df = pd.DataFrame(results)
 
-    # Classification Metrics
+    # Classification Metrics (Rhythm-Aware Rule Detector)
     y_true = res_df["true_stressed"].astype(int)
     y_pred = res_df["pred_stressed"].astype(int)
 
     report = classification_report(y_true, y_pred, output_dict=True)
     avg_lead_time = float(np.mean(lead_times)) if lead_times else 0.0
 
-    print("\n✅ Early Stress Detection Evaluation:")
+    # Per-persona breakdown
+    check_df = res_df.merge(cust[["persona"]].reset_index(), on="customer_id")
+    print("\n✅ Rule-Based Rhythm-Aware Stress Evaluation (by persona):")
+    print(pd.crosstab([check_df["persona"], check_df["true_stressed"]], check_df["pred_stressed"], rownames=["persona", "true"], colnames=["pred"]))
+
+    print("\n✅ Early Stress Detection Evaluation (Rule-Based):")
     print(f"  - Precision:          {report['1']['precision'] * 100:.1f}%")
     print(f"  - Recall:             {report['1']['recall'] * 100:.1f}%")
     print(f"  - F1-Score:           {report['1']['f1-score']:.4f}")
@@ -184,19 +209,22 @@ def evaluate_stress_detector(
 
     # Save artifact
     joblib.dump({
-        "detector_type": "rolling_window_cusum",
-        "drop_threshold": 0.28,
-        "window_days": 14,
-        "baseline_days": 45,
+        "detector_type": "rhythm_aware_rolling_window",
+        "persona_params": {
+            "salaried": {"window_days": 32, "baseline_days": 62, "drop_threshold": 0.28, "min_sustained_days": 5},
+            "farmer": {"window_days": 30, "baseline_days": 45, "drop_threshold": 0.55, "min_sustained_days": 10, "post_harvest_start": 60},
+            "vendor": {"window_days": 14, "baseline_days": 45, "drop_threshold": 0.30, "min_sustained_days": 7},
+            "gig_worker": {"window_days": 14, "baseline_days": 45, "drop_threshold": 0.30, "min_sustained_days": 7},
+        },
         "metrics": metrics,
     }, STRESS_MODEL_PATH)
 
-    # Merge with rhythm features for high-precision ML classification
+    # Merge with rhythm features for calibrated ML classification (out-of-fold CV)
     rhythm_path = "data/models/customer_rhythm_features.csv"
     if os.path.exists(rhythm_path):
         rhythm_df = pd.read_csv(rhythm_path)
         merged_ml = res_df.merge(rhythm_df, on="customer_id")
-        merged_ml = merged_ml.merge(cust[["base_daily_income", "tier"]].reset_index(), on="customer_id")
+        merged_ml = merged_ml.merge(cust[["base_daily_income", "tier", "persona"]].reset_index(), on="customer_id")
 
         persona_map = {"vendor": 0, "gig_worker": 1, "farmer": 2, "salaried": 3}
         merged_ml["persona_code"] = merged_ml["predicted_persona"].map(persona_map).fillna(0).astype(int)
@@ -214,29 +242,45 @@ def evaluate_stress_detector(
         X_stress = merged_ml[ml_feats]
         y_stress = merged_ml["true_stressed"].astype(int)
 
-        from sklearn.model_selection import train_test_split
+        from sklearn.model_selection import StratifiedKFold, cross_val_predict
         import lightgbm as lgb
-        X_tr, X_te, y_tr, y_te = train_test_split(X_stress, y_stress, test_size=0.25, random_state=42, stratify=y_stress)
 
-        stress_clf = lgb.LGBMClassifier(n_estimators=80, learning_rate=0.05, max_depth=4, random_state=42, verbose=-1)
-        stress_clf.fit(X_tr, y_tr)
+        skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+        base_clf = lgb.LGBMClassifier(
+            n_estimators=100, learning_rate=0.05, max_depth=4, random_state=42, verbose=-1
+        )
+        oof_proba = cross_val_predict(base_clf, X_stress, y_stress, cv=skf, method="predict_proba")[:, 1]
+        oof_pred = (oof_proba >= 0.45).astype(int)
+        ml_report = classification_report(y_stress, oof_pred, output_dict=True)
+        ml_auc = roc_auc_score(y_stress, oof_proba)
 
-        y_proba = stress_clf.predict_proba(X_te)[:, 1]
-        y_ml_pred = (y_proba >= 0.40).astype(int)
-        ml_report = classification_report(y_te, y_ml_pred, output_dict=True)
-        ml_auc = roc_auc_score(y_te, y_proba)
+        # Fit final model on all data for future live inference
+        stress_clf = lgb.LGBMClassifier(
+            n_estimators=100, learning_rate=0.05, max_depth=4, random_state=42, verbose=-1
+        )
+        stress_clf.fit(X_stress, y_stress)
 
-        print("\n🎯 High-Precision LightGBM Stress Classifier:")
+        # Save out-of-fold ML predictions into results CSV and unify `pred_stressed`
+        res_df["rule_pred_stressed"] = res_df["pred_stressed"]
+        res_df["ml_stress_prob"] = np.round(oof_proba, 4)
+        res_df["ml_pred_stressed"] = oof_pred.astype(bool)
+        res_df["pred_stressed"] = res_df["ml_pred_stressed"]
+
+        print("\n🎯 High-Precision LightGBM Stress Classifier (5-fold OOF):")
         print(f"  - ROC-AUC:            {ml_auc:.4f}")
         print(f"  - Precision:          {ml_report['1']['precision'] * 100:.1f}%")
         print(f"  - Recall:             {ml_report['1']['recall'] * 100:.1f}%")
+        print(f"  - F1-Score:           {ml_report['1']['f1-score']:.4f}")
         print(f"  - Accuracy:           {ml_report['accuracy'] * 100:.1f}%")
+        print(pd.crosstab([merged_ml["persona"], y_stress], oof_pred, rownames=["persona", "true"], colnames=["ml_pred"]))
 
         metrics["ml_classifier"] = {
             "roc_auc": round(float(ml_auc), 4),
             "precision": round(float(ml_report["1"]["precision"]), 4),
             "recall": round(float(ml_report["1"]["recall"]), 4),
+            "f1_score": round(float(ml_report["1"]["f1-score"]), 4),
             "accuracy": round(float(ml_report["accuracy"]), 4),
+            "detected_count": int(oof_pred.sum()),
         }
 
         joblib.dump(stress_clf, os.path.join(out_dir, "stress_lgb.joblib"))
