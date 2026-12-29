@@ -29,6 +29,7 @@ interface LoanJourneyStepperProps {
   customerName: string;
   contractId: string;
   onPlayText?: (text: string) => void;
+  onStopAudio?: () => void;
 }
 
 const STEP_FALLBACK_PROMPTS: Record<number, { hi: string; en: string }> = {
@@ -66,6 +67,7 @@ export const LoanJourneyStepper: React.FC<LoanJourneyStepperProps> = ({
   customerName,
   contractId,
   onPlayText,
+  onStopAudio,
 }) => {
   const [session, setSession] = useState<JourneySessionState | null>(null);
   const [currentStep, setCurrentStep] = useState<number>(1);
@@ -77,8 +79,14 @@ export const LoanJourneyStepper: React.FC<LoanJourneyStepperProps> = ({
   const [isAdvancing, setIsAdvancing] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  // Track which step was last auto-spoken so we don't repeat unnecessarily on re-renders
+  // Refs so callbacks never trigger effect re-runs / infinite loops
   const lastSpokenRef = useRef<string>('');
+  const showToastRef = useRef(showToast);
+  const onPlayTextRef = useRef(onPlayText);
+  const onStopAudioRef = useRef(onStopAudio);
+  showToastRef.current = showToast;
+  onPlayTextRef.current = onPlayText;
+  onStopAudioRef.current = onStopAudio;
 
   const stepNames = [
     'Language & Mode',
@@ -100,24 +108,30 @@ export const LoanJourneyStepper: React.FC<LoanJourneyStepperProps> = ({
     []
   );
 
-  const speakPrompt = useCallback(
-    (text: string) => {
-      if (!text) return;
-      if (onPlayText) {
-        onPlayText(text);
-      } else if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-        window.speechSynthesis.cancel();
-        const utter = new SpeechSynthesisUtterance(text);
-        utter.lang = 'hi-IN';
-        utter.rate = 0.95;
-        window.speechSynthesis.speak(utter);
-      }
-    },
-    [onPlayText]
-  );
+  const speakPrompt = useCallback((text: string) => {
+    if (!text) return;
+    if (onPlayTextRef.current) {
+      onPlayTextRef.current(text);
+    } else if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.cancel();
+      const utter = new SpeechSynthesisUtterance(text);
+      utter.lang = 'hi-IN';
+      utter.rate = 0.95;
+      window.speechSynthesis.speak(utter);
+    }
+  }, []);
+
+  const stopAudio = useCallback(() => {
+    if (onStopAudioRef.current) {
+      onStopAudioRef.current();
+    } else if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.cancel();
+    }
+  }, []);
 
   const initSession = useCallback(
     async (restart: boolean = false) => {
+      stopAudio();
       setIsLoading(true);
       setErrorMsg(null);
       lastSpokenRef.current = '';
@@ -136,25 +150,26 @@ export const LoanJourneyStepper: React.FC<LoanJourneyStepperProps> = ({
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         setErrorMsg(`Could not start backend journey session (${msg}).`);
-        showToast(`⚠️ Journey API error: ${msg}`);
+        showToastRef.current(`⚠️ Journey API error: ${msg}`);
       } finally {
         setIsLoading(false);
       }
     },
-    [customerId, showToast]
+    [customerId, stopAudio]
   );
 
   useEffect(() => {
     initSession(false);
-  }, [initSession]);
+    return () => {
+      stopAudio();
+    };
+  }, [initSession, stopAudio]);
 
-  // Auto-speak the current step's Hindi prompt whenever Voice-First mode is active
+  // Auto-speak the current step's Hindi prompt once per (session, step) in Voice-First mode
   useEffect(() => {
     if (isLoading || !session) return;
     if (mode !== 'voice') {
-      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-        window.speechSynthesis.cancel();
-      }
+      stopAudio();
       return;
     }
     const prompt = getPromptForCurrentStep(session, currentStep);
@@ -163,7 +178,7 @@ export const LoanJourneyStepper: React.FC<LoanJourneyStepperProps> = ({
       lastSpokenRef.current = key;
       speakPrompt(prompt.hi);
     }
-  }, [isLoading, session, currentStep, mode, getPromptForCurrentStep, speakPrompt]);
+  }, [isLoading, session?.session_id, currentStep, mode, getPromptForCurrentStep, speakPrompt, stopAudio]);
 
   const handleSelectMode = (nextMode: 'voice' | 'text') => {
     setMode(nextMode);
@@ -171,12 +186,10 @@ export const LoanJourneyStepper: React.FC<LoanJourneyStepperProps> = ({
       const prompt = getPromptForCurrentStep(session, currentStep);
       lastSpokenRef.current = `${session?.session_id || 'local'}:${currentStep}:voice`;
       speakPrompt(prompt.hi);
-      showToast('🔊 Voice-First mode ON — she will speak every step aloud.');
+      showToastRef.current('🔊 Voice-First mode ON — she will speak every step aloud.');
     } else {
-      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-        window.speechSynthesis.cancel();
-      }
-      showToast('📝 Text-First mode ON — quiet form view.');
+      stopAudio();
+      showToastRef.current('📝 Text-First mode ON — quiet form view.');
     }
   };
 

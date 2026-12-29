@@ -168,13 +168,13 @@ export const App: React.FC = () => {
     checkBackendHealth().then((ok) => setBackendConnected(ok));
   }, []);
 
-  const showToast = (text: string) => {
+  const showToast = useCallback((text: string) => {
     const id = Math.random().toString();
     setToasts((prev) => [...prev, { id, text }]);
     setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, 3800);
-  };
+  }, []);
 
   const handleToggleLanguage = (lang: 'en' | 'hi') => {
     setLanguage(lang);
@@ -205,6 +205,17 @@ export const App: React.FC = () => {
     audio.play().catch((err) => console.warn('Audio playback failed:', err));
   }, []);
 
+  // Helper: stop any playing server audio or browser speech
+  const stopAllAudio = useCallback(() => {
+    if (currentAudioRef.current) {
+      currentAudioRef.current.pause();
+      currentAudioRef.current = null;
+    }
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.cancel();
+    }
+  }, []);
+
   // Helper: play server audio (WAV for Gnani Timbre / MP3 for edge-tts), otherwise browser Hindi TTS
   const playReplyAudio = useCallback(
     async (
@@ -230,7 +241,7 @@ export const App: React.FC = () => {
         }
       }
     },
-    [playBase64Audio]
+    [playBase64Audio, showToast]
   );
 
   const handleSendManualMessage = useCallback(
@@ -555,6 +566,7 @@ export const App: React.FC = () => {
                           customerName={persona.name}
                           contractId={persona.contractId}
                           onPlayText={handleSpeakViaTts}
+                          onStopAudio={stopAllAudio}
                         />
                       ) : (
                         /* Standard Home Dashboard */
