@@ -147,3 +147,81 @@ def test_journey_with_matched_vendor_persona():
     )
     assert ok2.status_code == 200 and ok2.json()["current_step"] == 3
 
+
+def test_gnani_stt_and_tts_graceful_browser_fallback(monkeypatch):
+    from backend.gnani_client import GnaniAPIError
+
+    async def fail_stt(*args, **kwargs):
+        raise GnaniAPIError("Prisma STT failed: HTTP 403 (cf-ray: test-ray-123)")
+
+    async def fail_tts(*args, **kwargs):
+        raise GnaniAPIError("Timbre TTS failed: HTTP 403 (cf-ray: test-ray-456)")
+
+    async def ok_chat(messages, system_prompt="", temperature=0.3):
+        return {"text": "Namaste! Test reply.", "raw": {}}
+
+    monkeypatch.setattr(voice_route, "transcribe_audio", fail_stt)
+    monkeypatch.setattr(voice_route, "synthesize_speech", fail_tts)
+    monkeypatch.setattr(voice_route, "chat_with_evon", ok_chat)
+
+    # /process-audio returns structured 503 browser_stt fallback
+    r_audio = client.post(
+        "/api/voice/process-audio",
+        files={"audio_file": ("rec.webm", b"bytes", "audio/webm")},
+        data={"customer_id": "C00098", "synthesize_audio": "true"},
+    )
+    assert r_audio.status_code == 503
+    audio_body = r_audio.json()
+    assert audio_body["error"] == "stt_unavailable"
+    assert audio_body["fallback"] == "browser_stt"
+    assert "test-ray-123" in audio_body["detail"]
+
+    # /stt returns structured 503 browser_stt fallback
+    r_stt = client.post(
+        "/api/voice/stt",
+        files={"audio_file": ("rec.webm", b"bytes", "audio/webm")},
+        data={"language": "hi-IN"},
+    )
+    assert r_stt.status_code == 503
+    assert r_stt.json()["fallback"] == "browser_stt"
+
+    # /process-text returns 200 with tts_provider="browser" and audio_base64=None
+    r_text = client.post(
+        "/api/voice/process-text",
+        json={"message": "hello", "customer_id": "C00098", "synthesize_audio": True},
+    )
+    assert r_text.status_code == 200
+    text_body = r_text.json()
+    assert text_body["audio_base64"] is None
+    assert text_body["tts_provider"] == "browser"
+    assert "test-ray-456" in text_body["latency"]["tts_error"]
+
+    # /tts returns 200 with tts_provider="browser" and audio_base64=None
+    r_tts = client.post(
+        "/api/voice/tts",
+        data={"text": "namaste", "language": "hi-IN", "voice": "Nalini"},
+    )
+    assert r_tts.status_code == 200
+    tts_body = r_tts.json()
+    assert tts_body["audio_base64"] is None
+    assert tts_body["tts_provider"] == "browser"
+
+
+def test_gnani_check_includes_cf_ray():
+    import httpx
+    from backend.gnani_client import GnaniAPIError, _check
+
+    req = httpx.Request("POST", "https://api.vachana.ai/api/v1/tts/inference")
+    resp = httpx.Response(
+        403,
+        headers={"cf-ray": "abc123-SIN"},
+        text="<html>Attention Required! | Cloudflare</html>",
+        request=req,
+    )
+    try:
+        _check(resp, "Timbre TTS")
+        assert False, "Expected GnaniAPIError"
+    except GnaniAPIError as e:
+        assert "cf-ray: abc123-SIN" in str(e)
+
+

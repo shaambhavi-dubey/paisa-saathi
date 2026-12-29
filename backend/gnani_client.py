@@ -63,11 +63,13 @@ class LLMNotConfigured(Exception):
 
 
 def _check(response: httpx.Response, name: str) -> None:
-    """Raise an error that includes the server's message, not just the status code."""
+    """Raise an error that includes the server's message and cf-ray header when present."""
     if response.status_code >= 400:
         body = response.text[:500]
+        cf_ray = response.headers.get("cf-ray")
+        ray_info = f" (cf-ray: {cf_ray})" if cf_ray else ""
         raise GnaniAPIError(
-            f"{name} failed: HTTP {response.status_code} at {response.request.url}\n"
+            f"{name} failed: HTTP {response.status_code}{ray_info} at {response.request.url}\n"
             f"Response body: {body}"
         )
 

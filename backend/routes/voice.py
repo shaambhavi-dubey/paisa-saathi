@@ -7,13 +7,17 @@ Orchestrates:
 """
 
 import base64
+import logging
 import os
 import time
 from typing import Optional
 
 import pandas as pd
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
+
+logger = logging.getLogger(__name__)
 
 from backend.gnani_client import (
     chat_with_evon,
@@ -116,6 +120,7 @@ class VoiceResponse(BaseModel):
     assistant_reply: str
     audio_base64: Optional[str] = None
     audio_format: str = "audio/wav"
+    tts_provider: str = "none"  # "gnani" | "browser" | "none"
     latency: dict
     step: Optional[int] = None
 
@@ -155,7 +160,15 @@ async def process_audio(
         )
         user_transcript = stt_result.get("text", "").strip()
     except Exception as e:
-        raise HTTPException(status_code=502, detail=f"Prisma STT failed: {e}")
+        logger.warning("Prisma STT unavailable (returning browser_stt fallback): %s", e)
+        return JSONResponse(
+            status_code=503,
+            content={
+                "error": "stt_unavailable",
+                "fallback": "browser_stt",
+                "detail": str(e)[:300],
+            },
+        )
     latency_breakdown["stt_seconds"] = round(time.time() - t0, 2)
 
     if not user_transcript:
@@ -174,8 +187,9 @@ async def process_audio(
         raise HTTPException(status_code=502, detail=f"Evon LLM reasoning failed: {e}")
     latency_breakdown["llm_seconds"] = round(time.time() - t1, 2)
 
-    # Step 3: Timbre TTS (with graceful fallback)
+    # Step 3: Timbre TTS (with graceful browser fallback signal)
     audio_b64 = None
+    tts_provider = "none"
     if synthesize_audio:
         t2 = time.time()
         try:
@@ -185,10 +199,12 @@ async def process_audio(
                 voice="Nalini",
             )
             audio_b64 = base64.b64encode(tts_audio).decode("utf-8")
+            tts_provider = "gnani"
             latency_breakdown["tts_seconds"] = round(time.time() - t2, 2)
         except Exception as e:
-            # Non-blocking fallback: return text even if TTS fails
-            latency_breakdown["tts_error"] = str(e)
+            logger.warning("Timbre TTS unavailable (falling back to browser TTS): %s", e)
+            tts_provider = "browser"
+            latency_breakdown["tts_error"] = str(e)[:300]
             latency_breakdown["tts_seconds"] = round(time.time() - t2, 2)
 
     latency_breakdown["total_seconds"] = round(time.time() - t_start, 2)
@@ -198,6 +214,7 @@ async def process_audio(
         assistant_reply=assistant_reply,
         audio_base64=audio_b64,
         audio_format="audio/wav",
+        tts_provider=tts_provider,
         latency=latency_breakdown,
         step=journey_step,
     )
@@ -224,8 +241,9 @@ async def process_text(req: TextChatRequest):
         raise HTTPException(status_code=502, detail=f"Evon LLM reasoning failed: {e}")
     latency_breakdown["llm_seconds"] = round(time.time() - t1, 2)
 
-    # Timbre TTS
+    # Timbre TTS (with graceful browser fallback signal)
     audio_b64 = None
+    tts_provider = "none"
     if req.synthesize_audio:
         t2 = time.time()
         try:
@@ -235,9 +253,12 @@ async def process_text(req: TextChatRequest):
                 voice="Nalini",
             )
             audio_b64 = base64.b64encode(tts_audio).decode("utf-8")
+            tts_provider = "gnani"
             latency_breakdown["tts_seconds"] = round(time.time() - t2, 2)
         except Exception as e:
-            latency_breakdown["tts_error"] = str(e)
+            logger.warning("Timbre TTS unavailable (falling back to browser TTS): %s", e)
+            tts_provider = "browser"
+            latency_breakdown["tts_error"] = str(e)[:300]
             latency_breakdown["tts_seconds"] = round(time.time() - t2, 2)
 
     latency_breakdown["total_seconds"] = round(time.time() - t_start, 2)
@@ -247,6 +268,7 @@ async def process_text(req: TextChatRequest):
         assistant_reply=assistant_reply,
         audio_base64=audio_b64,
         audio_format="audio/wav",
+        tts_provider=tts_provider,
         latency=latency_breakdown,
         step=req.journey_step,
     )
@@ -258,16 +280,24 @@ async def text_to_speech(
     language: str = Form("hi-IN"),
     voice: str = Form("Nalini"),
 ):
-    """Direct TTS endpoint."""
+    """Direct TTS endpoint with graceful browser fallback signal."""
     try:
         audio_bytes = await synthesize_speech(text=text, language=language, voice=voice)
         return {
             "audio_base64": base64.b64encode(audio_bytes).decode("utf-8"),
             "format": "audio/wav",
             "size_bytes": len(audio_bytes),
+            "tts_provider": "gnani",
         }
     except Exception as e:
-        raise HTTPException(status_code=502, detail=f"Timbre TTS failed: {e}")
+        logger.warning("Direct Timbre TTS unavailable (falling back to browser TTS): %s", e)
+        return {
+            "audio_base64": None,
+            "format": "audio/wav",
+            "size_bytes": 0,
+            "tts_provider": "browser",
+            "error": str(e)[:300],
+        }
 
 
 @router.post("/stt")
@@ -275,7 +305,7 @@ async def speech_to_text(
     audio_file: UploadFile = File(...),
     language: str = Form("hi-IN"),
 ):
-    """Direct STT endpoint."""
+    """Direct STT endpoint with structured 503 browser fallback signal."""
     audio_bytes = await audio_file.read()
     try:
         result = await transcribe_audio(
@@ -286,4 +316,12 @@ async def speech_to_text(
         )
         return result
     except Exception as e:
-        raise HTTPException(status_code=502, detail=f"Prisma STT failed: {e}")
+        logger.warning("Direct Prisma STT unavailable (returning browser_stt fallback): %s", e)
+        return JSONResponse(
+            status_code=503,
+            content={
+                "error": "stt_unavailable",
+                "fallback": "browser_stt",
+                "detail": str(e)[:300],
+            },
+        )

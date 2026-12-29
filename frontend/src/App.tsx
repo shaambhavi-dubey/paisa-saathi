@@ -16,7 +16,15 @@ import {
   processVoiceText,
   processVoiceAudio,
   synthesizeSpeechAudio,
+  isServerSttDown,
 } from './services/api';
+import {
+  canListenInBrowser,
+  canSpeakInBrowser,
+  speakInBrowser,
+  startBrowserListening,
+  type BrowserListenController,
+} from './services/speech';
 import { Send, PiggyBank, Mic, Sparkles } from 'lucide-react';
 
 const BASE_PERSONAS: Record<string, Persona> = {
@@ -106,6 +114,7 @@ export const App: React.FC = () => {
   const [isScamModalOpen, setIsScamModalOpen] = useState(false);
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
+  const [voiceSource, setVoiceSource] = useState<'gnani' | 'browser'>('gnani');
   const [backendConnected, setBackendConnected] = useState(false);
 
   // Notifications Toast State
@@ -178,14 +187,14 @@ export const App: React.FC = () => {
     }
   };
 
-  // Refs for real microphone recording
+  // Refs for real microphone recording (server MediaRecorder + browser SpeechRecognition fallback)
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
   const currentAudioRef = useRef<HTMLAudioElement | null>(null);
+  const browserListenRef = useRef<BrowserListenController | null>(null);
 
   // Helper: play base64-encoded WAV audio from Timbre TTS
   const playBase64Audio = useCallback((base64: string, format: string = 'audio/wav') => {
-    // Stop any currently playing audio
     if (currentAudioRef.current) {
       currentAudioRef.current.pause();
       currentAudioRef.current = null;
@@ -196,14 +205,113 @@ export const App: React.FC = () => {
     audio.play().catch((err) => console.warn('Audio playback failed:', err));
   }, []);
 
+  // Helper: play server Timbre audio when present, otherwise browser Hindi TTS
+  const playReplyAudio = useCallback(
+    async (replyText: string, audioBase64?: string | null) => {
+      if (audioBase64) {
+        setVoiceSource('gnani');
+        playBase64Audio(audioBase64);
+        showToast('🔊 Playing Timbre TTS response...');
+        return;
+      }
+      if (canSpeakInBrowser()) {
+        setVoiceSource('browser');
+        showToast('🔊 Playing via browser Hindi voice (Gnani TTS unavailable)');
+        try {
+          await speakInBrowser(replyText, 'hi-IN');
+        } catch (err) {
+          console.warn('Browser TTS failed:', err);
+        }
+      }
+    },
+    [playBase64Audio]
+  );
+
+  const handleSendManualMessage = useCallback(
+    async (text: string) => {
+      const userMsg: ChatMessage = {
+        id: Date.now().toString(),
+        sender: 'user',
+        senderName: persona.name,
+        time: new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' }),
+        hindiText: text,
+        englishSubtitle: text,
+      };
+      setMessages((prev) => [...prev, userMsg]);
+
+      const res = await processVoiceText(text, persona.id);
+      if (res.isFallback) {
+        showToast(`⚠️ Backend unreachable: ${res.error || 'offline fallback shown'}`);
+      }
+      const assistantMsg: ChatMessage = {
+        id: (Date.now() + 1).toString(),
+        sender: 'assistant',
+        senderName: 'Paisa Saathi AI',
+        time: new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' }),
+        hindiText: res.assistant_reply,
+        englishSubtitle: res.assistant_reply,
+        audioBase64: res.audio_base64 || undefined,
+        audioDuration: res.latency?.tts_seconds
+          ? `${res.latency.tts_seconds}s`
+          : res.tts_provider === 'browser'
+          ? 'Browser TTS'
+          : '0:08',
+      };
+      setMessages((prev) => [...prev, assistantMsg]);
+
+      await playReplyAudio(res.assistant_reply, res.audio_base64);
+    },
+    [persona.id, persona.name, playReplyAudio]
+  );
+
   const handleMicPress = useCallback(async () => {
-    // If currently recording, stop and process
+    // Stop active browser SpeechRecognition session
+    if (isRecording && browserListenRef.current) {
+      browserListenRef.current.stop();
+      browserListenRef.current = null;
+      setIsRecording(false);
+      return;
+    }
+
+    // Stop active MediaRecorder session
     if (isRecording && mediaRecorderRef.current) {
       mediaRecorderRef.current.stop();
       return;
     }
 
-    // Request microphone permission and start recording
+    // If server-side Gnani STT was recently unavailable (e.g., Cloudflare 403 on Render),
+    // go straight to browser SpeechRecognition → server Groq LLM (text-only path works on Render).
+    if (isServerSttDown()) {
+      if (!canListenInBrowser()) {
+        showToast('⚠️ Voice input unavailable in this browser. Please type your message.');
+        setIsDrawerOpen(true);
+        return;
+      }
+      setVoiceSource('browser');
+      setIsRecording(true);
+      setIsDrawerOpen(true);
+      showToast('🎙️ Listening via browser Hindi voice... (Tap mic to stop)');
+      const controller = startBrowserListening('hi-IN');
+      browserListenRef.current = controller;
+      try {
+        const transcript = await controller.promise;
+        browserListenRef.current = null;
+        setIsRecording(false);
+        await handleSendManualMessage(transcript);
+      } catch (err) {
+        browserListenRef.current = null;
+        setIsRecording(false);
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg !== 'no_speech') {
+          showToast(`⚠️ Browser voice error: ${msg}. Please type instead.`);
+        } else {
+          showToast('⚠️ No speech detected. Please try again or type.');
+        }
+      }
+      return;
+    }
+
+    // Primary path: record audio and send to FastAPI (Gnani Prisma STT → Groq LLM → Timbre TTS)
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       const mediaRecorder = new MediaRecorder(stream, {
@@ -221,7 +329,6 @@ export const App: React.FC = () => {
       };
 
       mediaRecorder.onstop = async () => {
-        // Stop all tracks to release the microphone
         stream.getTracks().forEach((track) => track.stop());
         setIsRecording(false);
 
@@ -235,24 +342,33 @@ export const App: React.FC = () => {
         showToast('🔄 Processing voice... (Prisma STT → LLM → Timbre TTS)');
         setIsDrawerOpen(true);
 
-        // Send real audio to backend for STT → LLM → TTS pipeline
         const res = await processVoiceAudio(audioBlob, persona.id);
+
+        // Structured 503 fallback signal from backend -> switch cleanly to browser SpeechRecognition
+        if (res.stt_fallback === 'browser_stt') {
+          setVoiceSource('browser');
+          showToast(
+            canListenInBrowser()
+              ? 'ℹ️ Server STT unavailable — switched to browser Hindi voice. Tap mic to speak!'
+              : 'ℹ️ Server STT unavailable — please type your message in the chat box.'
+          );
+          return;
+        }
+
         if (res.isFallback) {
           showToast(`⚠️ Backend voice error: ${res.error || 'unreachable'}`);
         }
 
-        // Add user message with real transcript from Prisma STT
         const userMsg: ChatMessage = {
           id: Date.now().toString(),
           sender: 'user',
           senderName: persona.name,
           time: new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' }),
           hindiText: res.user_transcript,
-          englishSubtitle: res.user_transcript, // STT gives us the actual transcript
+          englishSubtitle: res.user_transcript,
         };
         setMessages((prev) => [...prev, userMsg]);
 
-        // Add assistant reply with TTS audio
         const assistantMsg: ChatMessage = {
           id: (Date.now() + 1).toString(),
           sender: 'assistant',
@@ -261,15 +377,15 @@ export const App: React.FC = () => {
           hindiText: res.assistant_reply,
           englishSubtitle: res.assistant_reply,
           audioBase64: res.audio_base64 || undefined,
-          audioDuration: res.latency?.tts_seconds ? `${res.latency.tts_seconds}s` : '0:08',
+          audioDuration: res.latency?.tts_seconds
+            ? `${res.latency.tts_seconds}s`
+            : res.tts_provider === 'browser'
+            ? 'Browser TTS'
+            : '0:08',
         };
         setMessages((prev) => [...prev, assistantMsg]);
 
-        // Auto-play the TTS response audio if available
-        if (res.audio_base64) {
-          playBase64Audio(res.audio_base64);
-          showToast('🔊 Playing Timbre TTS response...');
-        }
+        await playReplyAudio(res.assistant_reply, res.audio_base64);
       };
 
       mediaRecorder.start();
@@ -279,73 +395,18 @@ export const App: React.FC = () => {
       console.error('Microphone access error:', err);
       showToast('⚠️ Microphone access denied. Please allow microphone permission.');
     }
-  }, [isRecording, persona.id, persona.name, showToast, playBase64Audio]);
-
-  const handleSendManualMessage = async (text: string) => {
-    const userMsg: ChatMessage = {
-      id: Date.now().toString(),
-      sender: 'user',
-      senderName: persona.name,
-      time: new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' }),
-      hindiText: text,
-      englishSubtitle: text,
-    };
-    setMessages((prev) => [...prev, userMsg]);
-
-    const res = await processVoiceText(text, persona.id);
-    if (res.isFallback) {
-      showToast(`⚠️ Backend unreachable: ${res.error || 'offline fallback shown'}`);
-    }
-    const assistantMsg: ChatMessage = {
-      id: (Date.now() + 1).toString(),
-      sender: 'assistant',
-      senderName: 'Paisa Saathi AI',
-      time: new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' }),
-      hindiText: res.assistant_reply,
-      englishSubtitle: res.assistant_reply,
-      audioBase64: res.audio_base64 || undefined,
-      audioDuration: res.latency?.tts_seconds ? `${res.latency.tts_seconds}s` : '0:08',
-    };
-    setMessages((prev) => [...prev, assistantMsg]);
-
-    // Auto-play TTS audio for text messages too
-    if (res.audio_base64) {
-      playBase64Audio(res.audio_base64);
-    }
-  };
+  }, [isRecording, persona.id, persona.name, handleSendManualMessage, playReplyAudio]);
 
   const handleSpeakViaTts = useCallback(
     async (text: string) => {
-      showToast(`🔊 Speaking via Timbre TTS...`);
       const res = await synthesizeSpeechAudio(text, 'hi-IN', 'Nalini');
-      if (res.audio_base64) {
-        playBase64Audio(res.audio_base64);
-      } else if ('speechSynthesis' in window) {
-        window.speechSynthesis.cancel();
-        const utterance = new SpeechSynthesisUtterance(text);
-        utterance.lang = 'hi-IN';
-        utterance.rate = 0.95;
-        window.speechSynthesis.speak(utterance);
-      }
+      await playReplyAudio(text, res.audio_base64);
     },
-    [playBase64Audio]
+    [playReplyAudio]
   );
 
   const handlePlayAudioNote = (msg: ChatMessage) => {
-    if (msg.audioBase64) {
-      showToast(`🔊 Playing Timbre TTS audio: "${msg.hindiText.substring(0, 40)}..."`);
-      playBase64Audio(msg.audioBase64);
-    } else {
-      // Fallback to browser speech synthesis only when no Timbre audio exists
-      showToast(`🔊 Playing (browser TTS fallback): "${msg.hindiText.substring(0, 40)}..."`);
-      if ('speechSynthesis' in window) {
-        window.speechSynthesis.cancel();
-        const utterance = new SpeechSynthesisUtterance(msg.hindiText);
-        utterance.lang = 'hi-IN';
-        utterance.rate = 0.95;
-        window.speechSynthesis.speak(utterance);
-      }
-    }
+    void playReplyAudio(msg.hindiText, msg.audioBase64);
   };
 
   return (
@@ -406,6 +467,11 @@ export const App: React.FC = () => {
                   <span className="flex items-center gap-1.5">
                     <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
                     Live Mobile Voice Banking Simulator
+                    {voiceSource === 'browser' && (
+                      <span className="ml-1 px-1.5 py-0.5 rounded bg-amber-900/60 text-amber-300 border border-amber-700/60 text-[10px]">
+                        Browser Voice
+                      </span>
+                    )}
                   </span>
                   <div className="flex items-center gap-2">
                     <button

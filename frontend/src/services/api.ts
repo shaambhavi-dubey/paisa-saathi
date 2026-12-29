@@ -9,6 +9,24 @@ import type {
 const BASE_URL = (import.meta.env.VITE_API_URL || '').replace(/\/$/, '');
 const API_BASE = `${BASE_URL}/api`;
 
+// If server-side Gnani STT is unavailable (e.g., Cloudflare 403 on Render),
+// switch straight to browser SpeechRecognition for 5 minutes so users don't
+// wait on a failing upload every turn, then re-probe automatically.
+const SERVER_STT_RETRY_MS = 5 * 60 * 1000;
+let serverSttDownUntil = 0;
+
+export function isServerSttDown(): boolean {
+  return Date.now() < serverSttDownUntil;
+}
+
+export function markServerSttDown(): void {
+  serverSttDownUntil = Date.now() + SERVER_STT_RETRY_MS;
+}
+
+export function clearServerSttDown(): void {
+  serverSttDownUntil = 0;
+}
+
 function mimeTypeToExtension(mimeType: string): string {
   const lower = mimeType.toLowerCase();
   if (lower.includes('webm')) return 'webm';
@@ -37,7 +55,8 @@ export async function processVoiceText(
   journeyStep?: number
 ): Promise<{
   assistant_reply: string;
-  audio_base64?: string;
+  audio_base64?: string | null;
+  tts_provider?: 'gnani' | 'browser' | 'none';
   latency?: Record<string, number>;
   isFallback?: boolean;
   error?: string;
@@ -64,6 +83,7 @@ export async function processVoiceText(
     return {
       assistant_reply:
         'Abhi backend AI se sampark nahi ho paya. Kripya thodi der baad dobara koshish karein. Loan ke 6 steps hain: Bhasha chunav, Consent, Pehchan, Aay pushti, Offer, aur Antim pushti.',
+      tts_provider: 'browser',
       isFallback: true,
       error: errorMsg,
     };
@@ -77,7 +97,9 @@ export async function processVoiceAudio(
 ): Promise<{
   user_transcript: string;
   assistant_reply: string;
-  audio_base64?: string;
+  audio_base64?: string | null;
+  tts_provider?: 'gnani' | 'browser' | 'none';
+  stt_fallback?: 'browser_stt';
   latency?: Record<string, number>;
   isFallback?: boolean;
   error?: string;
@@ -101,10 +123,24 @@ export async function processVoiceAudio(
       method: 'POST',
       body: formData,
     });
+    if (res.status === 503) {
+      const payload = await res.json().catch(() => ({}));
+      if (payload?.fallback === 'browser_stt') {
+        markServerSttDown();
+        return {
+          user_transcript: '',
+          assistant_reply: '',
+          stt_fallback: 'browser_stt',
+          isFallback: true,
+          error: payload?.detail || 'Server STT unavailable',
+        };
+      }
+    }
     if (!res.ok) {
       const detail = await res.text().catch(() => '');
       throw new Error(`HTTP ${res.status}${detail ? `: ${detail.slice(0, 140)}` : ''}`);
     }
+    clearServerSttDown();
     return await res.json();
   } catch (err) {
     const errorMsg = err instanceof Error ? err.message : String(err);
@@ -113,6 +149,7 @@ export async function processVoiceAudio(
       user_transcript: '(Voice upload failed — offline fallback)',
       assistant_reply:
         'Maaf kijiye, awaaz server tak nahi pahunch saki. Kripya internet connection ya backend status check karein, ya neeche likhkar poochhein.',
+      tts_provider: 'browser',
       isFallback: true,
       error: errorMsg,
     };
@@ -123,7 +160,7 @@ export async function synthesizeSpeechAudio(
   text: string,
   language: string = 'hi-IN',
   voice: string = 'Nalini'
-): Promise<{ audio_base64?: string; error?: string }> {
+): Promise<{ audio_base64?: string | null; tts_provider?: 'gnani' | 'browser'; error?: string }> {
   try {
     const formData = new FormData();
     formData.append('text', text);
@@ -138,7 +175,7 @@ export async function synthesizeSpeechAudio(
   } catch (err) {
     const errorMsg = err instanceof Error ? err.message : String(err);
     console.warn('Backend TTS failed:', errorMsg);
-    return { error: errorMsg };
+    return { audio_base64: null, tts_provider: 'browser', error: errorMsg };
   }
 }
 
