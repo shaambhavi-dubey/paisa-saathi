@@ -205,18 +205,24 @@ export const App: React.FC = () => {
     audio.play().catch((err) => console.warn('Audio playback failed:', err));
   }, []);
 
-  // Helper: play server Timbre audio when present, otherwise browser Hindi TTS
+  // Helper: play server audio (WAV for Gnani Timbre / MP3 for edge-tts), otherwise browser Hindi TTS
   const playReplyAudio = useCallback(
-    async (replyText: string, audioBase64?: string | null) => {
+    async (
+      replyText: string,
+      audioBase64?: string | null,
+      audioFormat: string = 'audio/wav',
+      ttsProvider?: string
+    ) => {
       if (audioBase64) {
         setVoiceSource('gnani');
-        playBase64Audio(audioBase64);
-        showToast('🔊 Playing Timbre TTS response...');
+        playBase64Audio(audioBase64, audioFormat);
+        const label = ttsProvider === 'edge_tts' ? 'Neural Hindi TTS' : 'Timbre TTS';
+        showToast(`🔊 Playing ${label} response...`);
         return;
       }
       if (canSpeakInBrowser()) {
         setVoiceSource('browser');
-        showToast('🔊 Playing via browser Hindi voice (Gnani TTS unavailable)');
+        showToast('🔊 Playing via browser Hindi voice');
         try {
           await speakInBrowser(replyText, 'hi-IN');
         } catch (err) {
@@ -251,15 +257,15 @@ export const App: React.FC = () => {
         hindiText: res.assistant_reply,
         englishSubtitle: res.assistant_reply,
         audioBase64: res.audio_base64 || undefined,
-        audioDuration: res.latency?.tts_seconds
+        audioFormat: res.audio_format || 'audio/wav',
+        ttsProvider: res.tts_provider || (res.audio_base64 ? 'gnani' : 'browser'),
+        audioDuration: res.audio_base64 && res.latency?.tts_seconds
           ? `${res.latency.tts_seconds}s`
-          : res.tts_provider === 'browser'
-          ? 'Browser TTS'
-          : '0:08',
+          : undefined,
       };
       setMessages((prev) => [...prev, assistantMsg]);
 
-      await playReplyAudio(res.assistant_reply, res.audio_base64);
+      await playReplyAudio(res.assistant_reply, res.audio_base64, res.audio_format, res.tts_provider);
     },
     [persona.id, persona.name, playReplyAudio]
   );
@@ -377,15 +383,15 @@ export const App: React.FC = () => {
           hindiText: res.assistant_reply,
           englishSubtitle: res.assistant_reply,
           audioBase64: res.audio_base64 || undefined,
-          audioDuration: res.latency?.tts_seconds
+          audioFormat: res.audio_format || 'audio/wav',
+          ttsProvider: res.tts_provider || (res.audio_base64 ? 'gnani' : 'browser'),
+          audioDuration: res.audio_base64 && res.latency?.tts_seconds
             ? `${res.latency.tts_seconds}s`
-            : res.tts_provider === 'browser'
-            ? 'Browser TTS'
-            : '0:08',
+            : undefined,
         };
         setMessages((prev) => [...prev, assistantMsg]);
 
-        await playReplyAudio(res.assistant_reply, res.audio_base64);
+        await playReplyAudio(res.assistant_reply, res.audio_base64, res.audio_format, res.tts_provider);
       };
 
       mediaRecorder.start();
@@ -400,13 +406,13 @@ export const App: React.FC = () => {
   const handleSpeakViaTts = useCallback(
     async (text: string) => {
       const res = await synthesizeSpeechAudio(text, 'hi-IN', 'Nalini');
-      await playReplyAudio(text, res.audio_base64);
+      await playReplyAudio(text, res.audio_base64, res.format, res.tts_provider);
     },
     [playReplyAudio]
   );
 
   const handlePlayAudioNote = (msg: ChatMessage) => {
-    void playReplyAudio(msg.hindiText, msg.audioBase64);
+    void playReplyAudio(msg.hindiText, msg.audioBase64, msg.audioFormat, msg.ttsProvider);
   };
 
   return (

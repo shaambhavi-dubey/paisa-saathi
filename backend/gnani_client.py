@@ -191,3 +191,59 @@ async def chat_with_evon(
         except (KeyError, IndexError, TypeError):
             text = str(data)
         return {"text": text, "raw": data}
+
+
+GROQ_WHISPER_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
+GROQ_WHISPER_MODEL = os.getenv("GROQ_WHISPER_MODEL", "whisper-large-v3-turbo")
+EDGE_TTS_VOICE_HI = os.getenv("EDGE_TTS_VOICE_HI", "hi-IN-SwaraNeural")
+EDGE_TTS_VOICE_EN = os.getenv("EDGE_TTS_VOICE_EN", "en-IN-NeerjaNeural")
+
+
+async def transcribe_with_groq_whisper(
+    audio_bytes: bytes,
+    language: str = "hi-IN",
+    filename: str = "audio.webm",
+    content_type: str = "audio/webm",
+) -> dict:
+    """
+    Free-tier Hindi/Hinglish STT via Groq Whisper (uses existing GROQ_API_KEY).
+    """
+    if not GROQ_API_KEY:
+        raise LLMNotConfigured("GROQ_API_KEY is not set for Groq Whisper STT fallback.")
+
+    whisper_lang = (language or "hi-IN").split("-")[0].lower()
+    async with httpx.AsyncClient(timeout=60.0) as client:
+        response = await client.post(
+            GROQ_WHISPER_URL,
+            headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
+            files={"file": (filename or "audio.webm", audio_bytes, content_type or "audio/webm")},
+            data={"model": GROQ_WHISPER_MODEL, "language": whisper_lang},
+        )
+        _check(response, "Groq Whisper STT")
+        data = response.json()
+        return {"text": data.get("text", "").strip(), "raw": data}
+
+
+async def synthesize_with_edge_tts(
+    text: str,
+    language: str = "hi-IN",
+    voice: str | None = None,
+) -> bytes:
+    """
+    Free neural Hindi/English TTS via edge-tts (no API key required).
+    Returns MP3 bytes.
+    """
+    import edge_tts
+
+    if voice is None:
+        voice = EDGE_TTS_VOICE_EN if (language or "").lower().startswith("en") else EDGE_TTS_VOICE_HI
+
+    communicate = edge_tts.Communicate(text=text, voice=voice)
+    chunks: list[bytes] = []
+    async for chunk in communicate.stream():
+        if chunk.get("type") == "audio":
+            chunks.append(chunk["data"])
+    audio_bytes = b"".join(chunks)
+    if not audio_bytes:
+        raise GnaniAPIError("edge-tts returned empty audio stream")
+    return audio_bytes

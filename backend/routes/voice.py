@@ -22,7 +22,9 @@ logger = logging.getLogger(__name__)
 from backend.gnani_client import (
     chat_with_evon,
     synthesize_speech,
+    synthesize_with_edge_tts,
     transcribe_audio,
+    transcribe_with_groq_whisper,
 )
 
 router = APIRouter(prefix="/api/voice", tags=["voice"])
@@ -77,7 +79,7 @@ def build_system_prompt(customer_id: Optional[str] = None, step: Optional[int] =
                 f"\n\nGrahak ki jankari:\n"
                 f"- Grahak ID: {customer_id}\n"
                 f"- Karya: {persona}\n"
-                f"- Rozana aumdan: lagbhag ₹{income:.0f}\n"
+                f"- Rozana aamdani: lagbhag ₹{income:.0f}\n"
                 f"- Bazaar ka mukhy din: {market_day}\n"
                 f"- Loan status: {'Pehle se chhota loan chal raha hai' if profile.get('has_loan') else 'Naya aawedak'}\n"
             )
@@ -120,9 +122,78 @@ class VoiceResponse(BaseModel):
     assistant_reply: str
     audio_base64: Optional[str] = None
     audio_format: str = "audio/wav"
-    tts_provider: str = "none"  # "gnani" | "browser" | "none"
+    stt_provider: str = "none"  # "gnani" | "groq_whisper" | "none"
+    tts_provider: str = "none"  # "gnani" | "edge_tts" | "browser" | "none"
     latency: dict
     step: Optional[int] = None
+
+
+async def _run_stt_chain(
+    audio_bytes: bytes,
+    language: str,
+    filename: str,
+    content_type: str,
+) -> tuple[str, str]:
+    """
+    STT provider chain:
+      1. Gnani Prisma v2.5 (primary when reachable)
+      2. Groq Whisper large-v3-turbo (free tier, uses existing GROQ_API_KEY)
+    Returns (transcript, provider_name).
+    """
+    errors = []
+    try:
+        res = await transcribe_audio(
+            audio_bytes,
+            language=language,
+            filename=filename,
+            content_type=content_type,
+        )
+        return res.get("text", "").strip(), "gnani"
+    except Exception as e:
+        logger.warning("Prisma STT unavailable, trying Groq Whisper fallback: %s", e)
+        errors.append(f"gnani: {str(e)[:180]}")
+
+    try:
+        res = await transcribe_with_groq_whisper(
+            audio_bytes,
+            language=language,
+            filename=filename,
+            content_type=content_type,
+        )
+        return res.get("text", "").strip(), "groq_whisper"
+    except Exception as e:
+        logger.warning("Groq Whisper STT unavailable: %s", e)
+        errors.append(f"groq_whisper: {str(e)[:180]}")
+        raise RuntimeError(" | ".join(errors))
+
+
+async def _run_tts_chain(
+    text: str,
+    language: str,
+    voice: str = "Nalini",
+) -> tuple[Optional[str], str, str, Optional[str]]:
+    """
+    TTS provider chain:
+      1. Gnani Timbre v2.5 (WAV, primary when reachable)
+      2. edge-tts hi-IN-SwaraNeural (MP3, completely free, no API key)
+      3. Browser speechSynthesis fallback signal
+    Returns (audio_base64, audio_format, tts_provider, error_str).
+    """
+    errors = []
+    try:
+        wav_bytes = await synthesize_speech(text=text, language=language, voice=voice)
+        return base64.b64encode(wav_bytes).decode("utf-8"), "audio/wav", "gnani", None
+    except Exception as e:
+        logger.warning("Timbre TTS unavailable, trying free edge-tts fallback: %s", e)
+        errors.append(f"gnani: {str(e)[:180]}")
+
+    try:
+        mp3_bytes = await synthesize_with_edge_tts(text=text, language=language)
+        return base64.b64encode(mp3_bytes).decode("utf-8"), "audio/mpeg", "edge_tts", None
+    except Exception as e:
+        logger.warning("edge-tts unavailable, falling back to browser TTS: %s", e)
+        errors.append(f"edge_tts: {str(e)[:180]}")
+        return None, "audio/wav", "browser", " | ".join(errors)
 
 
 @router.post("/process-audio", response_model=VoiceResponse)
@@ -149,18 +220,17 @@ async def process_audio(
     if len(audio_bytes) == 0:
         raise HTTPException(status_code=400, detail="Empty audio file received")
 
-    # Step 1: Prisma STT (forward original filename and MIME type for ffmpeg)
+    # Step 1: STT chain (Gnani Prisma -> Groq Whisper -> 503 browser_stt)
     t0 = time.time()
     try:
-        stt_result = await transcribe_audio(
+        user_transcript, stt_provider = await _run_stt_chain(
             audio_bytes,
             language=language,
-            filename=audio_file.filename or "audio.wav",
-            content_type=audio_file.content_type or "audio/wav",
+            filename=audio_file.filename or "audio.webm",
+            content_type=audio_file.content_type or "audio/webm",
         )
-        user_transcript = stt_result.get("text", "").strip()
     except Exception as e:
-        logger.warning("Prisma STT unavailable (returning browser_stt fallback): %s", e)
+        logger.warning("All server STT providers unavailable: %s", e)
         return JSONResponse(
             status_code=503,
             content={
@@ -174,7 +244,7 @@ async def process_audio(
     if not user_transcript:
         user_transcript = "..."
 
-    # Step 2: Evon LLM Reasoning
+    # Step 2: LLM Reasoning
     t1 = time.time()
     system_prompt = build_system_prompt(customer_id, journey_step)
     try:
@@ -187,25 +257,20 @@ async def process_audio(
         raise HTTPException(status_code=502, detail=f"Evon LLM reasoning failed: {e}")
     latency_breakdown["llm_seconds"] = round(time.time() - t1, 2)
 
-    # Step 3: Timbre TTS (with graceful browser fallback signal)
+    # Step 3: TTS chain (Gnani Timbre -> free edge-tts -> browser TTS)
     audio_b64 = None
+    audio_format = "audio/wav"
     tts_provider = "none"
     if synthesize_audio:
         t2 = time.time()
-        try:
-            tts_audio = await synthesize_speech(
-                text=assistant_reply,
-                language=language,
-                voice="Nalini",
-            )
-            audio_b64 = base64.b64encode(tts_audio).decode("utf-8")
-            tts_provider = "gnani"
-            latency_breakdown["tts_seconds"] = round(time.time() - t2, 2)
-        except Exception as e:
-            logger.warning("Timbre TTS unavailable (falling back to browser TTS): %s", e)
-            tts_provider = "browser"
-            latency_breakdown["tts_error"] = str(e)[:300]
-            latency_breakdown["tts_seconds"] = round(time.time() - t2, 2)
+        audio_b64, audio_format, tts_provider, tts_err = await _run_tts_chain(
+            text=assistant_reply,
+            language=language,
+            voice="Nalini",
+        )
+        if tts_err:
+            latency_breakdown["tts_error"] = tts_err
+        latency_breakdown["tts_seconds"] = round(time.time() - t2, 2)
 
     latency_breakdown["total_seconds"] = round(time.time() - t_start, 2)
 
@@ -213,7 +278,8 @@ async def process_audio(
         user_transcript=user_transcript,
         assistant_reply=assistant_reply,
         audio_base64=audio_b64,
-        audio_format="audio/wav",
+        audio_format=audio_format,
+        stt_provider=stt_provider,
         tts_provider=tts_provider,
         latency=latency_breakdown,
         step=journey_step,
@@ -241,25 +307,20 @@ async def process_text(req: TextChatRequest):
         raise HTTPException(status_code=502, detail=f"Evon LLM reasoning failed: {e}")
     latency_breakdown["llm_seconds"] = round(time.time() - t1, 2)
 
-    # Timbre TTS (with graceful browser fallback signal)
+    # TTS chain (Gnani Timbre -> free edge-tts -> browser TTS)
     audio_b64 = None
+    audio_format = "audio/wav"
     tts_provider = "none"
     if req.synthesize_audio:
         t2 = time.time()
-        try:
-            tts_audio = await synthesize_speech(
-                text=assistant_reply,
-                language=req.language,
-                voice="Nalini",
-            )
-            audio_b64 = base64.b64encode(tts_audio).decode("utf-8")
-            tts_provider = "gnani"
-            latency_breakdown["tts_seconds"] = round(time.time() - t2, 2)
-        except Exception as e:
-            logger.warning("Timbre TTS unavailable (falling back to browser TTS): %s", e)
-            tts_provider = "browser"
-            latency_breakdown["tts_error"] = str(e)[:300]
-            latency_breakdown["tts_seconds"] = round(time.time() - t2, 2)
+        audio_b64, audio_format, tts_provider, tts_err = await _run_tts_chain(
+            text=assistant_reply,
+            language=req.language,
+            voice="Nalini",
+        )
+        if tts_err:
+            latency_breakdown["tts_error"] = tts_err
+        latency_breakdown["tts_seconds"] = round(time.time() - t2, 2)
 
     latency_breakdown["total_seconds"] = round(time.time() - t_start, 2)
 
@@ -267,7 +328,8 @@ async def process_text(req: TextChatRequest):
         user_transcript=req.message,
         assistant_reply=assistant_reply,
         audio_base64=audio_b64,
-        audio_format="audio/wav",
+        audio_format=audio_format,
+        stt_provider="text",
         tts_provider=tts_provider,
         latency=latency_breakdown,
         step=req.journey_step,
@@ -280,24 +342,20 @@ async def text_to_speech(
     language: str = Form("hi-IN"),
     voice: str = Form("Nalini"),
 ):
-    """Direct TTS endpoint with graceful browser fallback signal."""
-    try:
-        audio_bytes = await synthesize_speech(text=text, language=language, voice=voice)
-        return {
-            "audio_base64": base64.b64encode(audio_bytes).decode("utf-8"),
-            "format": "audio/wav",
-            "size_bytes": len(audio_bytes),
-            "tts_provider": "gnani",
-        }
-    except Exception as e:
-        logger.warning("Direct Timbre TTS unavailable (falling back to browser TTS): %s", e)
-        return {
-            "audio_base64": None,
-            "format": "audio/wav",
-            "size_bytes": 0,
-            "tts_provider": "browser",
-            "error": str(e)[:300],
-        }
+    """Direct TTS endpoint (Gnani Timbre -> free edge-tts -> browser TTS)."""
+    audio_b64, audio_format, tts_provider, tts_err = await _run_tts_chain(
+        text=text, language=language, voice=voice
+    )
+    size_bytes = len(base64.b64decode(audio_b64)) if audio_b64 else 0
+    resp = {
+        "audio_base64": audio_b64,
+        "format": audio_format,
+        "size_bytes": size_bytes,
+        "tts_provider": tts_provider,
+    }
+    if tts_err:
+        resp["error"] = tts_err
+    return resp
 
 
 @router.post("/stt")
@@ -305,18 +363,18 @@ async def speech_to_text(
     audio_file: UploadFile = File(...),
     language: str = Form("hi-IN"),
 ):
-    """Direct STT endpoint with structured 503 browser fallback signal."""
+    """Direct STT endpoint (Gnani Prisma -> Groq Whisper -> 503 browser_stt)."""
     audio_bytes = await audio_file.read()
     try:
-        result = await transcribe_audio(
+        text, provider = await _run_stt_chain(
             audio_bytes,
             language=language,
-            filename=audio_file.filename or "audio.wav",
-            content_type=audio_file.content_type or "audio/wav",
+            filename=audio_file.filename or "audio.webm",
+            content_type=audio_file.content_type or "audio/webm",
         )
-        return result
+        return {"text": text, "stt_provider": provider}
     except Exception as e:
-        logger.warning("Direct Prisma STT unavailable (returning browser_stt fallback): %s", e)
+        logger.warning("All server STT providers unavailable: %s", e)
         return JSONResponse(
             status_code=503,
             content={

@@ -154,8 +154,20 @@ def test_gnani_stt_and_tts_graceful_browser_fallback(monkeypatch):
     async def fail_stt(*args, **kwargs):
         raise GnaniAPIError("Prisma STT failed: HTTP 403 (cf-ray: test-ray-123)")
 
+    async def fail_whisper(*args, **kwargs):
+        raise GnaniAPIError("Groq Whisper unavailable")
+
     async def fail_tts(*args, **kwargs):
         raise GnaniAPIError("Timbre TTS failed: HTTP 403 (cf-ray: test-ray-456)")
+
+    async def fail_edge(*args, **kwargs):
+        raise GnaniAPIError("edge-tts unavailable")
+
+    async def ok_whisper(*args, **kwargs):
+        return {"text": "namaste from whisper", "raw": {}}
+
+    async def ok_edge(*args, **kwargs):
+        return b"ID3-fake-mp3-bytes"
 
     async def ok_chat(messages, system_prompt="", temperature=0.3):
         return {"text": "Namaste! Test reply.", "raw": {}}
@@ -164,7 +176,27 @@ def test_gnani_stt_and_tts_graceful_browser_fallback(monkeypatch):
     monkeypatch.setattr(voice_route, "synthesize_speech", fail_tts)
     monkeypatch.setattr(voice_route, "chat_with_evon", ok_chat)
 
-    # /process-audio returns structured 503 browser_stt fallback
+    # 1. Gnani blocked -> falls back seamlessly to Groq Whisper + edge-tts (MP3)
+    monkeypatch.setattr(voice_route, "transcribe_with_groq_whisper", ok_whisper)
+    monkeypatch.setattr(voice_route, "synthesize_with_edge_tts", ok_edge)
+
+    r_chain = client.post(
+        "/api/voice/process-audio",
+        files={"audio_file": ("rec.webm", b"bytes", "audio/webm")},
+        data={"customer_id": "C00098", "synthesize_audio": "true"},
+    )
+    assert r_chain.status_code == 200
+    chain_body = r_chain.json()
+    assert chain_body["user_transcript"] == "namaste from whisper"
+    assert chain_body["stt_provider"] == "groq_whisper"
+    assert chain_body["tts_provider"] == "edge_tts"
+    assert chain_body["audio_format"] == "audio/mpeg"
+    assert chain_body["audio_base64"] is not None
+
+    # 2. Both Gnani and free fallbacks fail -> structured 503 browser_stt & browser TTS
+    monkeypatch.setattr(voice_route, "transcribe_with_groq_whisper", fail_whisper)
+    monkeypatch.setattr(voice_route, "synthesize_with_edge_tts", fail_edge)
+
     r_audio = client.post(
         "/api/voice/process-audio",
         files={"audio_file": ("rec.webm", b"bytes", "audio/webm")},
@@ -176,7 +208,6 @@ def test_gnani_stt_and_tts_graceful_browser_fallback(monkeypatch):
     assert audio_body["fallback"] == "browser_stt"
     assert "test-ray-123" in audio_body["detail"]
 
-    # /stt returns structured 503 browser_stt fallback
     r_stt = client.post(
         "/api/voice/stt",
         files={"audio_file": ("rec.webm", b"bytes", "audio/webm")},
@@ -185,7 +216,6 @@ def test_gnani_stt_and_tts_graceful_browser_fallback(monkeypatch):
     assert r_stt.status_code == 503
     assert r_stt.json()["fallback"] == "browser_stt"
 
-    # /process-text returns 200 with tts_provider="browser" and audio_base64=None
     r_text = client.post(
         "/api/voice/process-text",
         json={"message": "hello", "customer_id": "C00098", "synthesize_audio": True},
@@ -196,7 +226,6 @@ def test_gnani_stt_and_tts_graceful_browser_fallback(monkeypatch):
     assert text_body["tts_provider"] == "browser"
     assert "test-ray-456" in text_body["latency"]["tts_error"]
 
-    # /tts returns 200 with tts_provider="browser" and audio_base64=None
     r_tts = client.post(
         "/api/voice/tts",
         data={"text": "namaste", "language": "hi-IN", "voice": "Nalini"},

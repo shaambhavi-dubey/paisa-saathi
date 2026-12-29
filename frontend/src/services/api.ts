@@ -56,7 +56,9 @@ export async function processVoiceText(
 ): Promise<{
   assistant_reply: string;
   audio_base64?: string | null;
-  tts_provider?: 'gnani' | 'browser' | 'none';
+  audio_format?: string;
+  stt_provider?: string;
+  tts_provider?: 'gnani' | 'edge_tts' | 'browser' | 'none';
   latency?: Record<string, number>;
   isFallback?: boolean;
   error?: string;
@@ -98,7 +100,9 @@ export async function processVoiceAudio(
   user_transcript: string;
   assistant_reply: string;
   audio_base64?: string | null;
-  tts_provider?: 'gnani' | 'browser' | 'none';
+  audio_format?: string;
+  stt_provider?: string;
+  tts_provider?: 'gnani' | 'edge_tts' | 'browser' | 'none';
   stt_fallback?: 'browser_stt';
   latency?: Record<string, number>;
   isFallback?: boolean;
@@ -160,7 +164,12 @@ export async function synthesizeSpeechAudio(
   text: string,
   language: string = 'hi-IN',
   voice: string = 'Nalini'
-): Promise<{ audio_base64?: string | null; tts_provider?: 'gnani' | 'browser'; error?: string }> {
+): Promise<{
+  audio_base64?: string | null;
+  format?: string;
+  tts_provider?: 'gnani' | 'edge_tts' | 'browser';
+  error?: string;
+}> {
   try {
     const formData = new FormData();
     formData.append('text', text);

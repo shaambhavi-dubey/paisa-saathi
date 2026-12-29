@@ -105,7 +105,11 @@ export const TranscriptDrawer: React.FC<TranscriptDrawerProps> = ({
                     </div>
                   </div>
                   <span className="font-mono text-emerald-300">
-                    {msg.audioDuration || '0:14'} / Timbre TTS
+                    {msg.audioBase64
+                      ? `${msg.audioDuration || '0:08'} / ${
+                          msg.ttsProvider === 'edge_tts' ? 'Neural Hindi TTS' : 'Timbre TTS'
+                        }`
+                      : 'Browser TTS'}
                   </span>
                 </div>
               </div>

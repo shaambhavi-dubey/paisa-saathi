@@ -25,6 +25,8 @@ export interface ChatMessage {
   englishSubtitle: string;
   audioDuration?: string;
   audioBase64?: string;
+  audioFormat?: string;
+  ttsProvider?: 'gnani' | 'edge_tts' | 'browser' | 'none';
 }
 
 export interface JourneyOffer {
