@@ -131,13 +131,13 @@ def build_step_prompts(state: dict, customer: Optional[dict] = None) -> Tuple[st
 
 
 @router.post("/start")
-async def start_or_resume_journey(customer_id: str = "C00000"):
+async def start_or_resume_journey(customer_id: str = "C00000", restart: bool = False):
     """
     Start or resume a 6-step guided loan journey for a customer.
-    Ensures save & resume so user progress is never lost.
+    Pass restart=true to start a fresh session from Step 1.
     """
-    # Check existing session
-    if customer_id in _customer_to_session:
+    # Check existing session unless restarting
+    if not restart and customer_id in _customer_to_session:
         session_id = _customer_to_session[customer_id]
         if session_id in _journey_sessions:
             session = _journey_sessions[session_id]
@@ -286,6 +286,24 @@ async def advance_journey_step(session_id: str, req: AdvanceStepRequest):
     session["spoken_prompt_hindi"] = hi
     session["spoken_prompt_en"] = en
 
+    return session
+
+
+@router.post("/{session_id}/go-to-step")
+async def go_to_journey_step(session_id: str, step: int = 1):
+    """Move an active journey session back/to a specific step (1-6) and refresh prompts."""
+    if session_id not in _journey_sessions:
+        raise HTTPException(status_code=404, detail="Journey session not found")
+    if step < 1 or step > 6:
+        raise HTTPException(status_code=400, detail="Step must be between 1 and 6")
+
+    session = _journey_sessions[session_id]
+    session["current_step"] = step
+    session["last_updated"] = datetime.now().isoformat()
+    cust = get_customer_row(session["customer_id"])
+    hi, en = build_step_prompts(session, cust)
+    session["spoken_prompt_hindi"] = hi
+    session["spoken_prompt_en"] = en
     return session
 
 

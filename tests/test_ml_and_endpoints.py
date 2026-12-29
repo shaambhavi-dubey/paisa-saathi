@@ -140,12 +140,24 @@ def test_journey_with_matched_vendor_persona():
         json={"step_input": {"consent": {"share_transactions": False}}},
     )
     assert bad.status_code == 400
-    # Restore consent and complete through step 6
+    # Restore consent and complete through step 3
     ok2 = client.post(
         f"/api/journey/{sid}/advance",
         json={"step_input": {"consent": {"share_transactions": True, "verify_identity": True, "evaluate_offers": True}}},
     )
     assert ok2.status_code == 200 and ok2.json()["current_step"] == 3
+
+    # Going back to step 1 updates spoken prompt back to Step 1 (never leaks Step 3 prompt)
+    back = client.post(f"/api/journey/{sid}/go-to-step?step=1")
+    assert back.status_code == 200
+    assert back.json()["current_step"] == 1
+    assert "bhasha" in back.json()["spoken_prompt_hindi"].lower()
+
+    # Restart creates a fresh Step 1 session
+    fresh = client.post("/api/journey/start?customer_id=C00098&restart=true")
+    assert fresh.status_code == 200
+    assert fresh.json()["session_id"] != sid
+    assert fresh.json()["current_step"] == 1
 
 
 def test_gnani_stt_and_tts_graceful_browser_fallback(monkeypatch):

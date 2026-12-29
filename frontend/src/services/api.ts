@@ -192,11 +192,28 @@ export async function synthesizeSpeechAudio(
 // 6-Step Loan Journey Endpoints
 // -------------------------------------------------------------
 export async function startLoanJourneySession(
-  customerId: string = 'C00098'
+  customerId: string = 'C00098',
+  restart: boolean = false
 ): Promise<JourneySessionState> {
-  const res = await fetch(`${API_BASE}/journey/start?customer_id=${encodeURIComponent(customerId)}`, {
+  const qs = `customer_id=${encodeURIComponent(customerId)}${restart ? '&restart=true' : ''}`;
+  const res = await fetch(`${API_BASE}/journey/start?${qs}`, {
     method: 'POST',
   });
+  if (!res.ok) {
+    const detail = await res.text().catch(() => '');
+    throw new Error(`HTTP ${res.status}${detail ? `: ${detail.slice(0, 140)}` : ''}`);
+  }
+  return await res.json();
+}
+
+export async function goToJourneyStep(
+  sessionId: string,
+  step: number
+): Promise<JourneySessionState> {
+  const res = await fetch(
+    `${API_BASE}/journey/${encodeURIComponent(sessionId)}/go-to-step?step=${encodeURIComponent(String(step))}`,
+    { method: 'POST' }
+  );
   if (!res.ok) {
     const detail = await res.text().catch(() => '');
     throw new Error(`HTTP ${res.status}${detail ? `: ${detail.slice(0, 140)}` : ''}`);

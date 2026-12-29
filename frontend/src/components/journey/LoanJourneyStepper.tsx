@@ -1,6 +1,7 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   Volume2,
+  VolumeX,
   FileText,
   Play,
   ShieldCheck,
@@ -10,10 +11,12 @@ import {
   Check,
   AlertTriangle,
   Loader2,
+  RotateCcw,
 } from 'lucide-react';
 import {
   startLoanJourneySession,
   advanceLoanJourney,
+  goToJourneyStep,
   withdrawJourneyConsent,
 } from '../../services/api';
 import type { JourneySessionState } from '../../types';
@@ -27,6 +30,33 @@ interface LoanJourneyStepperProps {
   contractId: string;
   onPlayText?: (text: string) => void;
 }
+
+const STEP_FALLBACK_PROMPTS: Record<number, { hi: string; en: string }> = {
+  1: {
+    hi: 'Namaste! Main Paisa Saathi hoon. Aap kis bhasha mein baat karna chahenge — Hindi ya English? Aur awaaz se ya likhkar?',
+    en: 'Hello! I am Paisa Saathi. Which language would you prefer — Hindi or English? And would you like to speak or type?',
+  },
+  2: {
+    hi: 'Aage badhne ke liye, kripya bataiye kya hum aapka len-den aur pehchan verify kar sakte hain? Aap jab chahein ise wapas le sakte hain.',
+    en: 'To proceed, do you consent to sharing your transaction history and identity verification? You can withdraw consent anytime.',
+  },
+  3: {
+    hi: 'Pehchan pushti: Kripya apna demo aavedan number pusht karein.',
+    en: 'Identity verification: Please confirm your demo ID for verification.',
+  },
+  4: {
+    hi: 'Kripya apni rozana aamdani aur vyapar ki jankari pusht karein.',
+    en: 'Please confirm your daily income and business details.',
+  },
+  5: {
+    hi: 'Aapke liye tayyar personal offer dekhein aur batayein kya aap ise lena chahenge.',
+    en: 'Review your personalized offer and choose whether to accept it.',
+  },
+  6: {
+    hi: 'Antim pushti: Aapka aavedan taiyar hai. Kya aap niyam aur shartein manjoor karte hain?',
+    en: 'Final confirmation: Your application summary is ready. Do you accept the terms?',
+  },
+};
 
 export const LoanJourneyStepper: React.FC<LoanJourneyStepperProps> = ({
   onExit,
@@ -47,6 +77,9 @@ export const LoanJourneyStepper: React.FC<LoanJourneyStepperProps> = ({
   const [isAdvancing, setIsAdvancing] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  // Track which step was last auto-spoken so we don't repeat unnecessarily on re-renders
+  const lastSpokenRef = useRef<string>('');
+
   const stepNames = [
     'Language & Mode',
     'Granular DPDP Consent',
@@ -56,34 +89,100 @@ export const LoanJourneyStepper: React.FC<LoanJourneyStepperProps> = ({
     'Digital Contract Sanction',
   ];
 
-  const initSession = useCallback(async () => {
-    setIsLoading(true);
-    setErrorMsg(null);
-    try {
-      const state = await startLoanJourneySession(customerId);
-      setSession(state);
-      const nextStep = state.status === 'COMPLETED' ? 1 : state.current_step;
-      setCurrentStep(nextStep);
-      setMode(state.mode === 'text' ? 'text' : 'voice');
-      setConsentRhythm(Boolean(state.consent?.share_transactions ?? true));
-      setConsentKyc(Boolean(state.consent?.verify_identity ?? true));
-      setConsentOffers(Boolean(state.consent?.evaluate_offers ?? true));
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setErrorMsg(`Could not start backend journey session (${msg}).`);
-      showToast(`⚠️ Journey API error: ${msg}`);
-    } finally {
-      setIsLoading(false);
-    }
-  }, [customerId, showToast]);
+  // Always return the prompt matching the currently displayed step
+  const getPromptForCurrentStep = useCallback(
+    (s: JourneySessionState | null, step: number) => {
+      if (s && s.current_step === step && s.spoken_prompt_hindi) {
+        return { hi: s.spoken_prompt_hindi, en: s.spoken_prompt_en || STEP_FALLBACK_PROMPTS[step]?.en || '' };
+      }
+      return STEP_FALLBACK_PROMPTS[step] || STEP_FALLBACK_PROMPTS[1];
+    },
+    []
+  );
+
+  const speakPrompt = useCallback(
+    (text: string) => {
+      if (!text) return;
+      if (onPlayText) {
+        onPlayText(text);
+      } else if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+        const utter = new SpeechSynthesisUtterance(text);
+        utter.lang = 'hi-IN';
+        utter.rate = 0.95;
+        window.speechSynthesis.speak(utter);
+      }
+    },
+    [onPlayText]
+  );
+
+  const initSession = useCallback(
+    async (restart: boolean = false) => {
+      setIsLoading(true);
+      setErrorMsg(null);
+      lastSpokenRef.current = '';
+      try {
+        let state = await startLoanJourneySession(customerId, restart);
+        // If previous session already finished, start fresh from Step 1
+        if (state.status === 'COMPLETED' && !restart) {
+          state = await startLoanJourneySession(customerId, true);
+        }
+        setSession(state);
+        setCurrentStep(state.current_step);
+        setMode(state.mode === 'text' ? 'text' : 'voice');
+        setConsentRhythm(Boolean(state.consent?.share_transactions ?? true));
+        setConsentKyc(Boolean(state.consent?.verify_identity ?? true));
+        setConsentOffers(Boolean(state.consent?.evaluate_offers ?? true));
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setErrorMsg(`Could not start backend journey session (${msg}).`);
+        showToast(`⚠️ Journey API error: ${msg}`);
+      } finally {
+        setIsLoading(false);
+      }
+    },
+    [customerId, showToast]
+  );
 
   useEffect(() => {
-    initSession();
+    initSession(false);
   }, [initSession]);
+
+  // Auto-speak the current step's Hindi prompt whenever Voice-First mode is active
+  useEffect(() => {
+    if (isLoading || !session) return;
+    if (mode !== 'voice') {
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+      }
+      return;
+    }
+    const prompt = getPromptForCurrentStep(session, currentStep);
+    const key = `${session.session_id}:${currentStep}:voice`;
+    if (lastSpokenRef.current !== key && prompt.hi) {
+      lastSpokenRef.current = key;
+      speakPrompt(prompt.hi);
+    }
+  }, [isLoading, session, currentStep, mode, getPromptForCurrentStep, speakPrompt]);
+
+  const handleSelectMode = (nextMode: 'voice' | 'text') => {
+    setMode(nextMode);
+    if (nextMode === 'voice') {
+      const prompt = getPromptForCurrentStep(session, currentStep);
+      lastSpokenRef.current = `${session?.session_id || 'local'}:${currentStep}:voice`;
+      speakPrompt(prompt.hi);
+      showToast('🔊 Voice-First mode ON — she will speak every step aloud.');
+    } else {
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+      }
+      showToast('📝 Text-First mode ON — quiet form view.');
+    }
+  };
 
   const handleNext = async () => {
     if (!session) {
-      await initSession();
+      await initSession(false);
       return;
     }
 
@@ -118,6 +217,11 @@ export const LoanJourneyStepper: React.FC<LoanJourneyStepperProps> = ({
       if (currentStep === 6 && updated.status === 'COMPLETED') {
         const finalContractId = updated.confirmation?.contract_id || contractId;
         showToast(`🎉 Contract ${finalContractId} Sanctioned! Verified via backend journey engine.`);
+        if (mode === 'voice') {
+          speakPrompt(
+            `Badhai ho! Aapka loan aavedan manjoor ho gaya hai. Aapka contract number hai ${finalContractId}.`
+          );
+        }
         onSuccess(finalContractId);
       } else if (updated.status === 'BLOCKED_GUARDRAIL') {
         showToast('🛡️ Anti-predatory guardrail triggered: restructure offered instead of new debt.');
@@ -131,11 +235,21 @@ export const LoanJourneyStepper: React.FC<LoanJourneyStepperProps> = ({
     }
   };
 
-  const handlePrev = () => {
-    if (currentStep > 1) {
-      setErrorMsg(null);
-      setCurrentStep(currentStep - 1);
+  const handlePrev = async () => {
+    if (currentStep <= 1) return;
+    const targetStep = currentStep - 1;
+    setErrorMsg(null);
+    if (session) {
+      try {
+        const updated = await goToJourneyStep(session.session_id, targetStep);
+        setSession(updated);
+        setCurrentStep(updated.current_step);
+        return;
+      } catch {
+        // Fallback to local step move if backend lacks endpoint momentarily
+      }
     }
+    setCurrentStep(targetStep);
   };
 
   const handleWithdrawConsent = async () => {
@@ -159,6 +273,7 @@ export const LoanJourneyStepper: React.FC<LoanJourneyStepperProps> = ({
     }
   };
 
+  const activePrompt = getPromptForCurrentStep(session, currentStep);
   const offer = session?.offer;
   const isBlocked = Boolean(offer?.loan_blocked);
   const isLoan = offer?.product_recommended === 'WORKING_CAPITAL_LOAN';
@@ -168,24 +283,32 @@ export const LoanJourneyStepper: React.FC<LoanJourneyStepperProps> = ({
   const personaLabel = session?.income_business?.persona ?? 'vendor';
   const syntheticId = session?.identity?.synthetic_id ?? `DEMO-${customerId}`;
   const activeContractId = session?.confirmation?.contract_id || contractId;
-  const spokenPromptHi =
-    session?.spoken_prompt_hindi || 'नमस्ते! लोन आवेदन में आपका स्वागत है।';
 
   return (
-    <div className="space-y-3.5 animate-in fade-in">
-      {/* Sticky Progress & Back Header */}
-      <div className="bg-white rounded-xl p-3 border border-stone-200 shadow-2xs flex items-center justify-between">
+    <div className="space-y-3 animate-in fade-in">
+      {/* Sticky Progress & Mode Header */}
+      <div className="bg-white rounded-xl p-3 border border-stone-200 shadow-2xs flex items-center justify-between gap-2">
         <div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5 flex-wrap">
             <span className="text-xs font-bold text-emerald-800">
               Step {currentStep} of 6
             </span>
             <span className="text-[10px] bg-emerald-100 text-emerald-800 font-semibold px-2 py-0.5 rounded-full">
               {stepNames[currentStep - 1]}
             </span>
+            <span
+              className={`text-[9px] font-bold px-1.5 py-0.5 rounded-full flex items-center gap-1 ${
+                mode === 'voice'
+                  ? 'bg-emerald-700 text-white'
+                  : 'bg-stone-200 text-slate-700'
+              }`}
+            >
+              {mode === 'voice' ? <Volume2 className="w-2.5 h-2.5" /> : <VolumeX className="w-2.5 h-2.5" />}
+              {mode === 'voice' ? 'Voice ON' : 'Text Mode'}
+            </span>
           </div>
           <div className="flex items-center gap-2 mt-1.5">
-            <div className="w-32 h-1.5 bg-stone-100 rounded-full overflow-hidden">
+            <div className="w-28 h-1.5 bg-stone-100 rounded-full overflow-hidden">
               <div
                 className="h-full bg-emerald-600 transition-all duration-300"
                 style={{ width: `${(currentStep / 6) * 100}%` }}
@@ -197,13 +320,58 @@ export const LoanJourneyStepper: React.FC<LoanJourneyStepperProps> = ({
           </div>
         </div>
 
-        <button
-          onClick={onExit}
-          className="text-[11px] text-slate-500 hover:text-slate-800 font-medium"
-        >
-          Save & Exit
-        </button>
+        <div className="flex flex-col items-end gap-1 shrink-0">
+          <button
+            onClick={onExit}
+            className="text-[11px] text-slate-500 hover:text-slate-800 font-medium"
+          >
+            Save & Exit
+          </button>
+          <button
+            onClick={() => initSession(true)}
+            className="text-[10px] text-emerald-700 hover:underline font-semibold flex items-center gap-0.5"
+          >
+            <RotateCcw className="w-2.5 h-2.5" /> Restart
+          </button>
+        </div>
       </div>
+
+      {/* Mode-Differentiated Guide Banner (Steps 2-6) */}
+      {!isLoading && currentStep > 1 && (
+        mode === 'voice' ? (
+          <div className="bg-gradient-to-r from-emerald-900 to-teal-800 text-white rounded-2xl p-3 shadow-md flex items-center gap-3">
+            <button
+              onClick={() => speakPrompt(activePrompt.hi)}
+              className="w-10 h-10 rounded-full bg-emerald-500 hover:bg-emerald-400 text-slate-950 flex items-center justify-center shrink-0 active:scale-95 shadow-sm"
+              title="Listen again"
+            >
+              <Play className="w-4 h-4 ml-0.5" />
+            </button>
+            <div className="flex-1 min-w-0">
+              <div className="flex items-center gap-1.5 text-[10px] font-bold text-emerald-200 uppercase tracking-wide">
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
+                <span>Voice Guidance • Speaking Hindi</span>
+              </div>
+              <p className="text-[11px] leading-snug text-white mt-0.5">
+                "{activePrompt.hi}"
+              </p>
+            </div>
+          </div>
+        ) : (
+          <div className="bg-stone-100 text-slate-600 rounded-xl px-3 py-2 border border-stone-200 flex items-center justify-between text-[10px]">
+            <span className="font-semibold flex items-center gap-1.5">
+              <FileText className="w-3.5 h-3.5 text-slate-500" />
+              Text-First Form Mode (Audio on demand)
+            </span>
+            <button
+              onClick={() => speakPrompt(activePrompt.hi)}
+              className="text-emerald-700 font-bold hover:underline flex items-center gap-1"
+            >
+              <Volume2 className="w-3 h-3" /> Read aloud
+            </button>
+          </div>
+        )
+      )}
 
       {/* Backend Error Banner */}
       {errorMsg && (
@@ -213,7 +381,7 @@ export const LoanJourneyStepper: React.FC<LoanJourneyStepperProps> = ({
             <span>{errorMsg}</span>
             {!session && (
               <button
-                onClick={initSession}
+                onClick={() => initSession(false)}
                 className="block mt-1 font-bold underline text-rose-900"
               >
                 Retry Connection
@@ -229,7 +397,7 @@ export const LoanJourneyStepper: React.FC<LoanJourneyStepperProps> = ({
           <span>Starting live journey session for {customerId}...</span>
         </div>
       ) : (
-        <div className="min-h-[380px]">
+        <div className="min-h-[360px]">
           {/* STEP 1: LANGUAGE & MODE */}
           {currentStep === 1 && (
             <div className="space-y-3 animate-in fade-in">
@@ -241,15 +409,15 @@ export const LoanJourneyStepper: React.FC<LoanJourneyStepperProps> = ({
                   Step 1: Preferred Interaction Mode
                 </h3>
                 <p className="text-xs text-slate-500 mt-1">
-                  Select how you'd like Paisa Saathi to converse with you throughout this application.
+                  Choose whether Paisa Saathi speaks every step aloud or shows a quiet text form.
                 </p>
 
                 <div className="space-y-2 mt-4">
                   <label
-                    onClick={() => setMode('voice')}
+                    onClick={() => handleSelectMode('voice')}
                     className={`flex items-center justify-between p-3 rounded-xl border-2 cursor-pointer transition-all ${
                       mode === 'voice'
-                        ? 'border-emerald-600 bg-emerald-50/50'
+                        ? 'border-emerald-600 bg-emerald-50/60'
                         : 'border-stone-200 bg-white hover:bg-stone-50'
                     }`}
                   >
@@ -258,7 +426,7 @@ export const LoanJourneyStepper: React.FC<LoanJourneyStepperProps> = ({
                         type="radio"
                         name="commMode"
                         checked={mode === 'voice'}
-                        onChange={() => setMode('voice')}
+                        onChange={() => handleSelectMode('voice')}
                         className="text-emerald-600 focus:ring-emerald-500 w-4 h-4"
                       />
                       <div>
@@ -266,7 +434,7 @@ export const LoanJourneyStepper: React.FC<LoanJourneyStepperProps> = ({
                           Voice-First Bilingual (आवाज़ और बोलकर)
                         </span>
                         <span className="text-[10px] text-slate-600">
-                          Spoken Hindi/English audio guidance at every step
+                          Auto-speaks Hindi guidance on every step
                         </span>
                       </div>
                     </div>
@@ -274,10 +442,10 @@ export const LoanJourneyStepper: React.FC<LoanJourneyStepperProps> = ({
                   </label>
 
                   <label
-                    onClick={() => setMode('text')}
-                    className={`flex items-center justify-between p-3 rounded-xl border cursor-pointer transition-all ${
+                    onClick={() => handleSelectMode('text')}
+                    className={`flex items-center justify-between p-3 rounded-xl border-2 cursor-pointer transition-all ${
                       mode === 'text'
-                        ? 'border-emerald-600 bg-emerald-50/50'
+                        ? 'border-slate-700 bg-stone-100/80'
                         : 'border-stone-200 bg-white hover:bg-stone-50'
                     }`}
                   >
@@ -286,37 +454,53 @@ export const LoanJourneyStepper: React.FC<LoanJourneyStepperProps> = ({
                         type="radio"
                         name="commMode"
                         checked={mode === 'text'}
-                        onChange={() => setMode('text')}
-                        className="text-emerald-600 focus:ring-emerald-500 w-4 h-4"
+                        onChange={() => handleSelectMode('text')}
+                        className="text-slate-700 focus:ring-slate-500 w-4 h-4"
                       />
                       <div>
                         <span className="text-xs font-bold text-slate-900 block">
                           Text-First (लिखकर पढ़ें)
                         </span>
                         <span className="text-[10px] text-slate-600">
-                          Standard visual forms with audio on-demand
+                          Quiet visual forms — tap Read Aloud only when needed
                         </span>
                       </div>
                     </div>
-                    <FileText className="w-4 h-4 text-slate-400" />
+                    <FileText className="w-4 h-4 text-slate-500" />
                   </label>
                 </div>
 
-                {/* Live Spoken Prompt from Backend */}
-                <div className="mt-3.5 bg-stone-50 p-2.5 rounded-xl border border-stone-200 flex items-center gap-2 text-xs">
-                  <button
-                    onClick={() => {
-                      if (onPlayText) onPlayText(spokenPromptHi);
-                      else showToast(`🔊 ${spokenPromptHi}`);
-                    }}
-                    className="w-7 h-7 rounded-full bg-emerald-700 text-white flex items-center justify-center shrink-0 active:scale-95"
-                  >
-                    <Play className="w-3.5 h-3.5 ml-0.5" />
-                  </button>
-                  <div className="text-[11px] text-slate-600">
-                    <span className="font-bold text-slate-800">Voice Assistant:</span> "{spokenPromptHi}"
+                {/* Live Preview Box changes between Voice and Text mode */}
+                {mode === 'voice' ? (
+                  <div className="mt-3.5 bg-gradient-to-r from-emerald-900 to-teal-800 text-white p-3 rounded-xl flex items-center gap-2.5 text-xs">
+                    <button
+                      onClick={() => speakPrompt(activePrompt.hi)}
+                      className="w-8 h-8 rounded-full bg-emerald-500 hover:bg-emerald-400 text-slate-950 flex items-center justify-center shrink-0 active:scale-95"
+                      title="Play Step 1 voice greeting"
+                    >
+                      <Play className="w-3.5 h-3.5 ml-0.5" />
+                    </button>
+                    <div className="text-[11px] leading-snug">
+                      <span className="font-bold text-emerald-200 block text-[10px]">
+                        🔊 Voice Assistant Active (Step 1):
+                      </span>
+                      "{activePrompt.hi}"
+                    </div>
                   </div>
-                </div>
+                ) : (
+                  <div className="mt-3.5 bg-stone-50 p-2.5 rounded-xl border border-stone-200 flex items-center justify-between text-[11px] text-slate-600">
+                    <span className="flex items-center gap-1.5">
+                      <VolumeX className="w-3.5 h-3.5 text-slate-400" />
+                      Silent form mode active.
+                    </span>
+                    <button
+                      onClick={() => speakPrompt(activePrompt.hi)}
+                      className="text-emerald-700 font-bold hover:underline"
+                    >
+                      Read Aloud
+                    </button>
+                  </div>
+                )}
               </div>
             </div>
           )}
@@ -336,8 +520,7 @@ export const LoanJourneyStepper: React.FC<LoanJourneyStepperProps> = ({
                   Step 2: Granular Consent Ledger
                 </h3>
                 <p className="text-xs text-slate-500 mt-1 leading-normal">
-                  {session?.spoken_prompt_en ||
-                    'Your financial rhythm is only analyzed with explicit consent. You can toggle or withdraw permissions anytime.'}
+                  {activePrompt.en}
                 </p>
 
                 <div className="mt-3 p-2.5 bg-stone-50 rounded-xl border border-stone-200 flex items-center justify-between">
@@ -465,10 +648,7 @@ export const LoanJourneyStepper: React.FC<LoanJourneyStepperProps> = ({
                 <h3 className="font-extrabold text-sm text-slate-900">
                   Step 4: Cash-Flow Rhythm Confirmation
                 </h3>
-                <p className="text-xs text-slate-500 mt-1">
-                  {session?.spoken_prompt_en ||
-                    'Pre-filled from backend cash-flow rhythm features.'}
-                </p>
+                <p className="text-xs text-slate-500 mt-1">{activePrompt.en}</p>
 
                 <div className="mt-3.5 space-y-2 text-xs">
                   <div className="p-3 bg-stone-50 rounded-xl border border-stone-200 flex justify-between items-center">
@@ -495,10 +675,6 @@ export const LoanJourneyStepper: React.FC<LoanJourneyStepperProps> = ({
                     <span className="text-[10px] bg-amber-200 text-amber-900 px-2 py-0.5 rounded font-bold capitalize">
                       {personaLabel}
                     </span>
-                  </div>
-
-                  <div className="p-2.5 bg-stone-50 rounded-xl border border-stone-200 text-[11px] text-slate-600">
-                    <span className="font-bold text-slate-800">Hindi Prompt:</span> {spokenPromptHi}
                   </div>
                 </div>
               </div>
@@ -528,7 +704,7 @@ export const LoanJourneyStepper: React.FC<LoanJourneyStepperProps> = ({
                   Step 5: Personalized Offer & Terms
                 </h3>
                 <p className="text-xs text-slate-500 mt-1">
-                  {offer?.reason_hindi || session?.spoken_prompt_en}
+                  {offer?.reason_hindi || activePrompt.en}
                 </p>
 
                 {isBlocked ? (
@@ -640,8 +816,18 @@ export const LoanJourneyStepper: React.FC<LoanJourneyStepperProps> = ({
                 </div>
 
                 <div className="mt-3 bg-stone-50 p-2.5 rounded-xl border border-stone-200 text-[11px] text-slate-600 flex items-center gap-2">
-                  <span className="text-base">🎙️</span>
-                  <span>Speak <em>"हाँ, मुझे मंज़ूर है"</em> or tap Confirm to finalize.</span>
+                  <span className="text-base">{mode === 'voice' ? '🎙️' : '✅'}</span>
+                  <span>
+                    {mode === 'voice' ? (
+                      <>
+                        Listen to the summary above, then tap <strong>Confirm & Sanction</strong>.
+                      </>
+                    ) : (
+                      <>
+                        Review the details above and tap <strong>Confirm & Sanction</strong>.
+                      </>
+                    )}
+                  </span>
                 </div>
               </div>
             </div>
